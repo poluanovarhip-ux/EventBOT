@@ -116,6 +116,16 @@ db.execute("create index if not exists ix_chat on items(chat_id)")
 db.execute("""create table if not exists members(
     chat_id integer, user_id integer, name text, username text,
     primary key(chat_id, user_id))""")
+db.execute("create table if not exists sent_marks(chat_id integer, key text, primary key(chat_id, key))")
+
+
+def was_sent(chat_id, key):
+    return db.execute("select 1 from sent_marks where chat_id=? and key=?", (chat_id, key)).fetchone() is not None
+
+
+def mark_sent(chat_id, key):
+    db.execute("insert or ignore into sent_marks(chat_id, key) values(?,?)", (chat_id, key))
+    db.commit()
 
 
 def remember(chat_id, uid, name, username=""):
@@ -264,6 +274,112 @@ async def reminder_loop():
                     db.commit()
         except Exception as e:
             print("reminder error:", e)
+
+
+def _digest_who(d):
+    name = escape(d.get("who") or "Без ответственного")
+    if d.get("who_id"):
+        return f'<a href="tg://user?id={int(d["who_id"])}">{name}</a>'
+    return name
+
+
+def _digest_text(chat, today):
+    events, due_today, overdue = [], [], {}
+    for (raw,) in db.execute("select data from items where chat_id=? and kind in ('event','task')", (chat,)).fetchall():
+        d = json.loads(raw)
+        if "start" in d:
+            if str(d.get("start", ""))[:10] == today:
+                events.append(d)
+        elif "due" in d:
+            due = d.get("due") or ""
+            if d.get("done") or not due:
+                continue
+            if due == today:
+                due_today.append(d)
+            elif due < today:
+                overdue.setdefault((d.get("who_id") or "", d.get("who") or ""), []).append(d)
+    parts = []
+    if events:
+        events.sort(key=lambda e: e["start"])
+        lines = []
+        for e in events:
+            line = f"{escape(e['start'][11:16])} — {escape(e.get('title', ''))}"
+            if e.get("zone"):
+                line += f" ({escape(e['zone'])})"
+            lines.append(line)
+        parts.append("<b>События сегодня</b>\n" + "\n".join(lines))
+    if due_today:
+        lines = []
+        for t in due_today:
+            line = escape(t.get("title", ""))
+            if t.get("who") or t.get("who_id"):
+                line += " — " + _digest_who(t)
+            lines.append(line)
+        parts.append("<b>Задачи на сегодня</b>\n" + "\n".join(lines))
+    if overdue:
+        blocks = []
+        for tasks in overdue.values():
+            titles = "\n".join(f"• {escape(t.get('title', ''))} (срок {escape(t['due'])})" for t in tasks)
+            blocks.append(_digest_who(tasks[0]) + "\n" + titles)
+        parts.append("<b>Просроченные задачи</b>\n" + "\n\n".join(blocks))
+    if not parts:
+        return "На сегодня событий и задач нет"
+    return "Сводка на сегодня\n\n" + "\n\n".join(parts)
+
+
+def _pre_event_text(chat, days_left):
+    open_tasks = no_owner = unanswered = 0
+    for kind, raw in db.execute("select kind, data from items where chat_id=? and kind in ('task','zone','guest')", (chat,)).fetchall():
+        d = json.loads(raw)
+        if kind == "task":
+            if not d.get("done"):
+                open_tasks += 1
+        elif kind == "zone":
+            if not d.get("who") and not d.get("who_id"):
+                no_owner += 1
+        elif d.get("status", "wait") == "wait":
+            try:
+                unanswered += int(d.get("count", 1))
+            except (TypeError, ValueError):
+                unanswered += 1
+    return (f"До мероприятия осталось {days_left} дн.\n"
+            f"Незакрытых задач: {open_tasks}\n"
+            f"Зон без ответственного: {no_owner}\n"
+            f"Гостей без ответа: {unanswered}")
+
+
+async def digest_loop():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            metas = {}
+            for chat, raw in db.execute("select chat_id, data from items where kind='meta' order by id").fetchall():
+                metas.setdefault(chat, raw)
+        except Exception as e:
+            print("digest error:", e)
+            continue
+        for chat, raw in metas.items():
+            try:
+                meta = json.loads(raw)
+                event_date = datetime.strptime(meta.get("date") or "", "%Y-%m-%d").date()
+                now = datetime.now(TZ).replace(tzinfo=None)
+                today = now.strftime("%Y-%m-%d")
+                try:
+                    dt = datetime.strptime(meta.get("digest_time") or "09:00", "%H:%M").time()
+                except (TypeError, ValueError):
+                    dt = datetime.strptime("09:00", "%H:%M").time()
+                if now.time() < dt:
+                    continue
+                if not was_sent(chat, "digest:" + today):
+                    await bot.send_message(chat, _digest_text(chat, today), parse_mode="HTML")
+                    mark_sent(chat, "digest:" + today)
+                days_left = (event_date - now.date()).days
+                key = f"pre:{days_left}:{meta['date']}"
+                if days_left in (7, 3, 1) and not was_sent(chat, key):
+                    await bot.send_message(chat, _pre_event_text(chat, days_left), parse_mode="HTML")
+                    mark_sent(chat, key)
+            except Exception as e:
+                print("digest error:", chat, e)
 
 
 # ---------- авторизация через initData ----------
@@ -456,6 +572,7 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
     asyncio.create_task(reminder_loop())
+    asyncio.create_task(digest_loop())
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
