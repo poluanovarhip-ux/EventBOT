@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Панель мероприятия</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:var(--tg-theme-bg-color,#fff);--fg:var(--tg-theme-text-color,#1c1c1e);--hint:var(--tg-theme-hint-color,#8a8a8e);
+--link:var(--tg-theme-link-color,#2481cc);--btn:var(--tg-theme-button-color,#2481cc);--btn-fg:var(--tg-theme-button-text-color,#fff);
+--sec:var(--tg-theme-secondary-bg-color,#f2f2f7);--bad:var(--tg-theme-destructive-text-color,#d93025);
+--line:color-mix(in srgb,var(--hint) 30%,transparent)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+#app{padding:12px 16px calc(130px + env(safe-area-inset-bottom))}
+h1{font-size:24px;margin:8px 0 2px;letter-spacing:-.01em}
+h2{font-size:13px;font-weight:600;color:var(--hint);margin:22px 0 4px}
+.s{color:var(--hint);font-size:14px}.bad{color:var(--bad)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+.card{background:var(--sec);border-radius:12px;padding:12px;border:0;text-align:left;color:inherit;font:inherit;width:100%}
+.card b{display:block;font-size:20px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+.bar{height:6px;border-radius:3px;background:var(--line);margin-top:8px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--btn)}.bar.over i{background:var(--bad)}
+.row{display:flex;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+.row.now{background:var(--sec);margin:0 -16px;padding:12px 16px}
+.b{flex:1;min-width:0}.t{word-break:break-word}.tm{min-width:50px;font-size:19px;font-weight:700;font-variant-numeric:tabular-nums}
+.done .t{text-decoration:line-through;color:var(--hint)}
+input[type=checkbox]{width:22px;height:22px;accent-color:var(--btn);margin:0}
+.chip{border:0;border-radius:14px;padding:6px 12px;font:inherit;font-size:13px;background:var(--sec);color:var(--fg)}
+.chip.yes{background:var(--btn);color:var(--btn-fg)}.chip.no{color:var(--hint);text-decoration:line-through}
+.amt{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
+.empty{color:var(--hint);text-align:center;padding:40px 8px}
+.alert{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad);border-radius:12px;padding:12px;margin-top:14px;width:100%;border:0;font:inherit;text-align:left}
+a{color:var(--link)}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bg);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;border:0;background:none;padding:14px 0;font:inherit;font-size:12px;color:var(--hint)}
+nav button[aria-current=true]{color:var(--btn);font-weight:600}
+#add{position:fixed;right:16px;bottom:calc(68px + env(safe-area-inset-bottom));width:52px;height:52px;border-radius:26px;border:0;background:var(--btn);color:var(--btn-fg);font-size:28px;line-height:1}
+#sheet{position:fixed;inset:0;background:var(--bg);overflow:auto;padding:16px 16px 120px;z-index:5}
+#sheet[hidden],#add[hidden]{display:none}
+#sheet h1{font-size:20px;margin:0 0 16px}
+#sheet label{display:block;font-size:13px;color:var(--hint);margin-top:12px}
+#sheet input,#sheet select{width:100%;padding:12px;margin-top:4px;border:1px solid var(--line);border-radius:10px;background:var(--sec);color:var(--fg);font:inherit}
+.del{margin-top:28px;width:100%;padding:12px;border:0;background:none;color:var(--bad);font:inherit}
+button:focus-visible,input:focus-visible{outline:2px solid var(--link);outline-offset:2px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<button id="add" aria-label="Добавить" hidden>+</button>
+<nav id="nav"></nav>
+<div id="sheet" hidden></div>
+<script>
+const tg=Telegram.WebApp;tg.ready();tg.expand();
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let members=[],items=[],view="home",sheet=null;
+const SUB=["zone","guest","vendor","track"];
+const NAV=[["home","Главная"],["event","Программа"],["task","Задачи"],["expense","Бюджет"],["more","Ещё"]];
+const K={
+ event:{add:"Пункт программы",f:[["start","Когда","datetime-local",1],["title","Что происходит","text",1],["zone","Зона","text",0,"zones"],["who","Ответственный","member"]]},
+ task:{add:"Задача",f:[["title","Задача","text",1],["who","Кто делает","member"],["due","Дедлайн","date"]]},
+ expense:{add:"Расход",f:[["title","Статья расхода","text",1],["amount","Сумма","number",1],["category","Категория","text",0,"cats"]]},
+ zone:{add:"Зона",f:[["title","Название зоны","text",1],["who","Ответственный","member"],["contact","Телефон или @ник"]]},
+ guest:{add:"Гость",f:[["title","Имя","text",1],["count","Сколько человек","number"]]},
+ vendor:{add:"Подрядчик",f:[["title","Название","text",1],["role","Что делает (звук, фото, кейтеринг)"],["contact","Телефон или @ник"]]},
+ track:{add:"Трек",f:[["title","Трек","text",1],["url","Ссылка","url"],["block","Блок","text",0,"blocks"]]},
+ meta:{add:"Данные мероприятия",f:[["name","Название","text",1],["date","Дата","date"],["budget","Общий бюджет","number"],["cur","Валюта (₽, €, $)"]]},
+};
+const of=k=>items.filter(i=>i.kind===k),meta=()=>of("meta")[0]||{};
+const sum=a=>a.reduce((s,x)=>s+(+x.amount||0),0);
+const money=n=>Math.round(n).toLocaleString("ru")+" "+(meta().cur||"₽");
+const sub=(...a)=>a.filter(Boolean).map(esc).join(", ");
+const nowISO=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,16);
+const dfmt=(d,o)=>new Date(d).toLocaleDateString("ru",o||{day:"numeric",month:"long"});
+const empty=t=>`<div class="empty">${t}</div>`;
+const bar=(p,over)=>`<div class="bar ${over?"over":""}"><i style="width:${Math.min(100,Math.max(0,p||0))}%"></i></div>`;
+const row=(i,o)=>`<div class="row ${o.c||""}" data-edit="${i.id}">${o.l||""}<div class="b"><div class="t">${esc(o.t)}</div>${o.s?`<div class="s">${o.s}</div>`:""}</div>${o.r||""}</div>`;
+const link=c=>!c?"":/^@/.test(c)?`<a href="https://t.me/${esc(c.slice(1))}">Написать</a>`:`<a href="tel:${esc(c)}">Позвонить</a>`;
+const ST={wait:"Ждём",yes:"Придёт",no:"Не придёт"};
+
+const V={
+home(){
+ const m=meta(),t=of("task"),ex=of("expense"),g=of("guest"),z=of("zone");
+ const done=t.filter(x=>x.done).length,paid=sum(ex.filter(x=>x.paid)),bud=+m.budget||0;
+ const days=m.date?Math.ceil((new Date(m.date)-new Date().setHours(0,0,0,0))/864e5):null;
+ const yes=g.filter(x=>x.status==="yes").reduce((a,x)=>a+(+x.count||1),0);
+ const free=z.filter(x=>!x.who).length;
+ const next=of("event").filter(e=>e.start>=nowISO()).sort((a,b)=>a.start.localeCompare(b.start)).slice(0,3);
+ const hot=t.filter(x=>!x.done).sort((a,b)=>(a.due||"9").localeCompare(b.due||"9")).slice(0,3);
+ return `<h1>${esc(m.name||"Новое мероприятие")}</h1>
+ <div class="s">${m.date?dfmt(m.date)+", "+(days>0?`через ${days} дн.`:days===0?"сегодня":"уже прошло"):"Укажи дату и бюджет в разделе «Ещё»"}</div>
+ ${free?`<button class="alert" data-go="zone">Зоны без ответственного: ${free}</button>`:""}
+ <div class="grid">
+  <button class="card" data-go="task"><span class="s">Задачи</span><b>${done} из ${t.length}</b>${bar(t.length&&done/t.length*100)}</button>
+  <button class="card" data-go="expense"><span class="s">Оплачено</span><b>${money(paid)}</b>${bud?bar(paid/bud*100,paid>bud):""}</button>
+  <button class="card" data-go="guest"><span class="s">Придут гости</span><b>${yes}</b></button>
+  <button class="card" data-go="zone"><span class="s">Зоны</span><b>${z.length-free} из ${z.length}</b></button>
+ </div>
+ <h2>Дальше по программе</h2>${next.map(e=>row(e,{l:`<div class="tm">${e.start.slice(11,16)}</div>`,t:e.title,s:sub(e.zone,e.who)})).join("")||empty("Программа пока пустая")}
+ <h2>Нужно сделать</h2>${hot.map(taskRow).join("")||empty("Всё сделано")}`;
+},
+event(){
+ const l=of("event").sort((a,b)=>a.start.localeCompare(b.start)),n=nowISO();
+ const cur=[...l].reverse().find(e=>e.start<=n&&e.start.slice(0,10)===n.slice(0,10));
+ let h="",d="";
+ for(const e of l){
+  if(e.start.slice(0,10)!==d){d=e.start.slice(0,10);h+=`<h2>${dfmt(d,{weekday:"long",day:"numeric",month:"long"})}</h2>`}
+  h+=row(e,{c:e===cur?"now":"",l:`<div class="tm">${e.start.slice(11,16)}</div>`,t:e.title,s:sub(e.zone,e.who)+(e===cur?" · идёт сейчас":"")});
+ }
+ return `<h1>Программа</h1>${h||empty("Добавь первый пункт программы кнопкой +")}`;
+},
+task(){
+ const l=of("task").sort((a,b)=>(a.done?1:0)-(b.done?1:0)||(a.due||"9").localeCompare(b.due||"9"));
+ return `<h1>Задачи</h1><div class="s">Сделано ${l.filter(x=>x.done).length} из ${l.length}</div>${l.map(taskRow).join("")||empty("Задач нет. Добавь первую кнопкой +")}`;
+},
+expense(){
+ const m=meta(),ex=of("expense"),bud=+m.budget||0,plan=sum(ex),paid=sum(ex.filter(x=>x.paid));
+ const cats={};ex.forEach(x=>{const c=x.category||"Без категории";cats[c]=(cats[c]||0)+(+x.amount||0)});
+ return `<h1>Бюджет</h1>
+ <div class="grid">
+  <div class="card"><span class="s">Запланировано</span><b>${money(plan)}</b></div>
+  <div class="card"><span class="s">Оплачено</span><b>${money(paid)}</b></div>
+  ${bud?`<div class="card"><span class="s">Бюджет</span><b>${money(bud)}</b></div>
+  <div class="card"><span class="s">Остаток</span><b class="${bud<plan?"bad":""}">${money(bud-plan)}</b></div>`:""}
+ </div>${bud?bar(plan/bud*100,plan>bud):""}
+ ${Object.keys(cats).length?"<h2>По категориям</h2>"+Object.entries(cats).sort((a,b)=>b[1]-a[1]).map(([c,v])=>`<div class="row"><div class="b">${esc(c)}</div><div class="amt">${money(v)}</div></div>`).join(""):""}
+ <h2>Расходы</h2>${ex.map(x=>row(x,{c:x.paid?"done":"",l:`<input type="checkbox" data-tog="${x.id}" data-f="paid" ${x.paid?"checked":""} aria-label="Оплачено">`,t:x.title,s:sub(x.category,x.paid?"оплачено":"к оплате"),r:`<div class="amt">${money(x.amount)}</div>`})).join("")||empty("Расходов нет. Добавь первый кнопкой +")}`;
+},
+more(){
+ const R=[["zone","Зоны и ответственные",of("zone").length],["guest","Гости",of("guest").length],["vendor","Подрядчики",of("vendor").length],["track","Музыка",of("track").length],["meta","Название, дата, бюджет",""]];
+ return `<h1>Ещё</h1>${R.map(([k,n,c])=>`<div class="row" data-go="${k}"><div class="b">${n}</div><div class="s">${c}</div></div>`).join("")}`;
+},
+zone(){
+ return `<h1>Зоны</h1>${of("zone").map(z=>row(z,{t:z.title,s:z.who?sub(z.who,of("event").filter(e=>e.zone===z.title).length+" в программе"):'<span class="bad">нет ответственного</span>',r:link(z.contact)})).join("")||empty("Добавь бар, вход, сцену, гардероб, технику")}`;
+},
+guest(){
+ const g=of("guest"),c=s=>g.filter(x=>(x.status||"wait")===s).reduce((a,x)=>a+(+x.count||1),0);
+ return `<h1>Гости</h1><div class="s">Придут ${c("yes")}, ждём ${c("wait")}, не придут ${c("no")}</div>`+
+ g.map(x=>{const s=x.status||"wait";return row(x,{t:x.title,s:+x.count>1?"Человек: "+x.count:"",r:`<button class="chip ${s}" data-cycle="${x.id}">${ST[s]}</button>`})}).join("")||empty("Список гостей пуст");
+},
+vendor(){
+ return `<h1>Подрядчики</h1>${of("vendor").map(v=>row(v,{t:v.title,s:sub(v.role),r:link(v.contact)})).join("")||empty("Добавь звук, свет, фото, кейтеринг")}`;
+},
+track(){
+ const l=of("track").sort((a,b)=>(a.block||"").localeCompare(b.block||""));let h="",b="";
+ for(const x of l){if((x.block||"")!==b){b=x.block||"";h+=`<h2>${esc(b||"Без блока")}</h2>`}
+  h+=row(x,{t:x.title,r:/^https?:\/\//.test(x.url||"")?`<a href="${esc(x.url)}">Слушать</a>`:""})}
+ return `<h1>Музыка</h1>${h||empty("Плейлист пуст. Добавь ссылки на треки")}`;
+}};
+function taskRow(x){
+ const late=!x.done&&x.due&&x.due<nowISO().slice(0,10);
+ return row(x,{c:x.done?"done":"",l:`<input type="checkbox" data-tog="${x.id}" data-f="done" ${x.done?"checked":""} aria-label="Готово">`,t:x.title,s:sub(x.who)+(x.due?`${x.who?", ":""}<span class="${late?"bad":""}">до ${dfmt(x.due)}</span>`:"")});
+}
+
+async function api(m,p,b){
+ const r=await fetch("/api"+p,{method:m,headers:{"X-Init-Data":tg.initData,"Content-Type":"application/json"},body:b?JSON.stringify(b):undefined});
+ if(!r.ok)throw new Error(await r.text());return r.json();
+}
+async function load(){try{items=await api("GET","/items");render()}catch(e){$("#app").innerHTML=empty(esc(e.message||"Ошибка загрузки"))}}
+function render(){
+ const nav=SUB.includes(view)?"more":view;
+ $("#nav").innerHTML=NAV.map(([k,n])=>`<button data-go="${k}" aria-current="${k===nav}">${n}</button>`).join("");
+ if(!sheet)$("#app").innerHTML=V[view]();
+ $("#add").hidden=!K[view]||!!sheet;
+ SUB.includes(view)||sheet?tg.BackButton.show():tg.BackButton.hide();
+}
+async function openSheet(kind,item){
+ try{members=await api("GET","/members")}catch(_){}
+ sheet={kind,item};const c=K[kind];
+ const dl={zones:of("zone").map(z=>z.title),cats:[...new Set(of("expense").map(e=>e.category).filter(Boolean))],blocks:["Приход гостей","Основная часть","Финал"]};
+ const field=([k,l,t="text",r,list])=>{
+  if(t==="member"){
+   const has=item?.who_id&&members.some(m=>m.id==item.who_id);
+   const opts=members.map(m=>`<option value="${m.id}" ${item?.who_id==m.id?"selected":""}>${esc(m.name+(m.username?" (@"+m.username+")":""))}</option>`).join("");
+   const old=item?.who&&!has?`<option value="legacy" selected>${esc(item.who)}</option>`:"";
+   return `<label for="f_${k}">${l} (необязательно)</label><select id="f_${k}"><option value="">Не выбран</option>${old}${opts}</select><div class="s" style="margin-top:6px">В списке те, кто писал в чат или открывал панель. Сделай бота админом чата, чтобы он видел всех.</div>`;
+  }
+  return `<label for="f_${k}">${l}${r?"":" (необязательно)"}</label><input id="f_${k}" type="${t}" ${t==="number"?'inputmode="decimal"':""} ${list?`list="dl_${list}"`:""} value="${esc(item?.[k]??(k==="count"?1:""))}">`;
+ };
+ $("#sheet").innerHTML=`<h1>${esc(c.add)}</h1>`+c.f.map(field).join("")
+  +Object.entries(dl).map(([n,a])=>`<datalist id="dl_${n}">${a.map(v=>`<option value="${esc(v)}">`).join("")}</datalist>`).join("")
+  +(item&&kind!=="meta"?'<button class="del" id="del">Удалить</button>':"");
+ $("#sheet").hidden=false;tg.MainButton.setText("Сохранить").show();render();
+}
+function closeSheet(){sheet=null;$("#sheet").hidden=true;tg.MainButton.hide();render()}
+async function save(){
+ const {kind,item}=sheet,d={};
+ for(const [k,l,t,r] of K[kind].f){
+  let v=$("#f_"+k).value.trim();
+  if(t==="member"){
+   if(v==="legacy"){d.who=item.who;d.who_id=item.who_id||""}
+   else{const m=members.find(m=>String(m.id)===v);d.who=m?m.name:"";d.who_id=m?m.id:""}
+   continue;
+  }
+  if(r&&!v)return tg.showAlert("Заполни поле: "+l);
+  d[k]=t==="number"&&v!==""?+v:v;
+ }
+ if(kind==="event"){
+  if(!d.who){const z=of("zone").find(z=>z.title.toLowerCase()===d.zone.toLowerCase());if(z){d.who=z.who||"";d.who_id=z.who_id||""}}
+  d.notified=false;
+ }
+ try{
+  item?.id?await api("PATCH","/items/"+item.id,d):await api("POST","/items",{kind,...d});
+  tg.HapticFeedback?.notificationOccurred("success");closeSheet();load();
+ }catch(e){tg.showAlert("Не удалось сохранить. Попробуй ещё раз.")}
+}
+tg.MainButton.onClick(()=>sheet&&save());
+tg.BackButton.onClick(()=>{if(sheet)closeSheet();else{view="more";render()}});
+
+document.addEventListener("click",async e=>{
+ const t=e.target;
+ const go=t.closest("[data-go]");
+ if(go){const k=go.dataset.go;if(k==="meta")openSheet("meta",meta().id?meta():null);else{view=k;render();scrollTo(0,0)}return}
+ if(t.closest("#add"))return openSheet(view);
+ if(t.id==="del")return tg.showConfirm("Удалить?",async ok=>{if(ok){await api("DELETE","/items/"+sheet.item.id);closeSheet();load()}});
+ const tog=t.closest("[data-tog]"),cyc=t.closest("[data-cycle]");
+ if(tog||cyc){
+  const el=tog||cyc,it=items.find(i=>i.id==el.dataset.tog||i.id==el.dataset.cycle);
+  const patch=tog?{[el.dataset.f]:tog.checked}:{status:{wait:"yes",yes:"no",no:"wait"}[it.status||"wait"]};
+  Object.assign(it,patch);render();
+  try{await api("PATCH","/items/"+it.id,patch)}catch(_){load()}return;
+ }
+ const ed=t.closest("[data-edit]");
+ if(ed&&!t.closest("a"))openSheet(...[items.find(i=>i.id==ed.dataset.edit)].map(i=>[i.kind,i])[0]);
+});
+load();
+setInterval(()=>{if(!sheet)load()},20000);
+</script>
+</body>
+</html>
