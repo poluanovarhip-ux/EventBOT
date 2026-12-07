@@ -18,6 +18,96 @@ PORT = int(os.getenv("PORT", "8080"))
 REMIND_MIN = 15
 KINDS = {"zone", "event", "track", "task", "expense", "guest", "vendor", "meta"}
 
+# Шаблоны мероприятий. Чтобы добавить новый, достаточно добавить запись в этот словарь.
+# events: время "HH:MM" в день мероприятия; tasks: days = за сколько дней до даты (отрицательное число).
+TEMPLATES = {
+    "wedding": {
+        "title": "Свадьба",
+        "categories": ["Площадка", "Кейтеринг", "Фото и видео", "Музыка", "Декор", "Платье и костюмы", "Прочее"],
+        "zones": ["Вход", "Банкетный зал", "Бар", "Гардероб", "Фотозона"],
+        "events": [
+            {"time": "14:00", "title": "Сбор гостей", "zone": "Вход"},
+            {"time": "15:00", "title": "Церемония"},
+            {"time": "16:30", "title": "Фотосессия"},
+            {"time": "18:00", "title": "Банкет", "zone": "Банкетный зал"},
+            {"time": "21:00", "title": "Первый танец", "zone": "Банкетный зал"},
+            {"time": "23:00", "title": "Завершение", "zone": "Банкетный зал"},
+        ],
+        "tasks": [
+            {"title": "Подтвердить площадку", "days": -60, "who": ""},
+            {"title": "Выбрать кейтеринг", "days": -45, "who": ""},
+            {"title": "Заказать фотографа", "days": -40, "who": ""},
+            {"title": "Разослать приглашения", "days": -30, "who": ""},
+            {"title": "Подтвердить меню с кейтерингом", "days": -14, "who": ""},
+            {"title": "Проверить рассадку", "days": -7, "who": ""},
+            {"title": "Проверить музыку и тайминг с ведущим", "days": -3, "who": ""},
+            {"title": "Проверить оплату подрядчиков", "days": -1, "who": ""},
+        ],
+        "guests": [],
+    },
+    "corporate": {
+        "title": "Корпоратив",
+        "categories": ["Площадка", "Кейтеринг", "Звук и свет", "Ведущий", "Подарки", "Прочее"],
+        "zones": ["Регистрация", "Основной зал", "Бар", "Сцена"],
+        "events": [
+            {"time": "18:00", "title": "Регистрация гостей"},
+            {"time": "18:30", "title": "Открытие и речь"},
+            {"time": "19:00", "title": "Основная программа"},
+            {"time": "20:30", "title": "Фуршет"},
+            {"time": "22:00", "title": "Завершение"},
+        ],
+        "tasks": [
+            {"title": "Согласовать площадку", "days": -30, "who": ""},
+            {"title": "Утвердить программу и спикеров", "days": -21, "who": ""},
+            {"title": "Заказать кейтеринг", "days": -14, "who": ""},
+            {"title": "Подготовить список гостей", "days": -10, "who": ""},
+            {"title": "Проверить звук и свет", "days": -2, "who": ""},
+            {"title": "Напечатать бейджи", "days": -1, "who": ""},
+        ],
+        "guests": [],
+    },
+    "concert": {
+        "title": "Концерт",
+        "categories": ["Площадка", "Звук и свет", "Артисты", "Билеты и реклама", "Охрана", "Прочее"],
+        "zones": ["Вход", "Сцена", "Гримёрка", "Бар", "Выход"],
+        "events": [
+            {"time": "16:00", "title": "Монтаж и саундчек"},
+            {"time": "18:00", "title": "Открытие дверей"},
+            {"time": "19:00", "title": "Разогревающий артист"},
+            {"time": "20:00", "title": "Основной концерт"},
+            {"time": "22:00", "title": "Завершение"},
+        ],
+        "tasks": [
+            {"title": "Подписать договор с площадкой", "days": -60, "who": ""},
+            {"title": "Согласовать райдер", "days": -30, "who": ""},
+            {"title": "Запустить продажу билетов", "days": -45, "who": ""},
+            {"title": "Заказать охрану", "days": -14, "who": ""},
+            {"title": "Проверить технику на площадке", "days": -1, "who": ""},
+            {"title": "Проверить списки на входе", "days": -1, "who": ""},
+        ],
+        "guests": [],
+    },
+    "birthday": {
+        "title": "День рождения",
+        "categories": ["Площадка", "Еда и напитки", "Торт", "Развлечения", "Подарки", "Прочее"],
+        "zones": ["Вход", "Гостиная", "Стол с едой", "Бар"],
+        "events": [
+            {"time": "17:00", "title": "Сбор гостей"},
+            {"time": "18:00", "title": "Торт и поздравления"},
+            {"time": "19:00", "title": "Игры и музыка"},
+            {"time": "21:00", "title": "Завершение"},
+        ],
+        "tasks": [
+            {"title": "Выбрать площадку", "days": -21, "who": ""},
+            {"title": "Составить список гостей", "days": -14, "who": ""},
+            {"title": "Заказать торт", "days": -7, "who": ""},
+            {"title": "Купить напитки и еду", "days": -2, "who": ""},
+            {"title": "Подготовить музыку", "days": -1, "who": ""},
+        ],
+        "guests": [],
+    },
+}
+
 db = sqlite3.connect(os.getenv("DB_PATH", "data.db"), check_same_thread=False)
 db.execute("""create table if not exists items(
     id integer primary key autoincrement, chat_id integer not null,
@@ -274,6 +364,78 @@ async def sos_api(request):
     return web.json_response({"ok": True})
 
 
+async def apply_template(request):
+    chat = await chat_of(request)
+    try:
+        name = (await request.json()).get("name")
+    except Exception:
+        raise web.HTTPBadRequest()
+    tpl = TEMPLATES.get(name) if isinstance(name, str) else None
+    if not tpl:
+        raise web.HTTPBadRequest()
+    rows = db.execute("select id, kind, data from items where chat_id=? order by id", (chat,)).fetchall()
+    have = [(i, k, json.loads(d)) for i, k, d in rows]
+    zones = {d.get("title", "").lower() for _, k, d in have if k == "zone"}
+    events = {(d.get("title"), d.get("start")) for _, k, d in have if k == "event"}
+    tasks = {d.get("title", "").lower() for _, k, d in have if k == "task"}
+    meta = next(((i, d) for i, k, d in have if k == "meta"), None)
+    base = None
+    try:
+        base = datetime.strptime((meta[1].get("date") if meta else "") or "", "%Y-%m-%d")
+    except (ValueError, TypeError):
+        pass
+
+    def add(kind, data):
+        db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
+                   (chat, kind, json.dumps(data, ensure_ascii=False)))
+
+    created = {"zone": 0, "task": 0, "event": 0}
+    skipped = skipped_events = 0
+    for title in tpl["zones"]:
+        if title.lower() in zones:
+            skipped += 1
+            continue
+        zones.add(title.lower())
+        add("zone", {"title": title, "who": "", "who_id": "", "contact": ""})
+        created["zone"] += 1
+    for t in tpl["tasks"]:
+        if t["title"].lower() in tasks:
+            skipped += 1
+            continue
+        tasks.add(t["title"].lower())
+        data = {"title": t["title"], "who": t.get("who", ""), "done": False}
+        if base:
+            data["due"] = (base + timedelta(days=t["days"])).strftime("%Y-%m-%d")
+        add("task", data)
+        created["task"] += 1
+    for e in tpl["events"]:
+        if not base:
+            skipped_events += 1
+            continue
+        start = base.strftime("%Y-%m-%d") + "T" + e["time"]
+        if (e["title"], start) in events:
+            skipped += 1
+            continue
+        events.add((e["title"], start))
+        add("event", {"start": start, "title": e["title"], "zone": e.get("zone", ""),
+                      "who": "", "who_id": "", "notified": False})
+        created["event"] += 1
+    old = meta[1].get("categories") if meta else None
+    cats = [c for c in old if isinstance(c, str)] if isinstance(old, list) else []
+    merged = cats + [c for c in tpl["categories"] if c not in cats]
+    if meta:
+        db.execute("update items set data=? where id=?",
+                   (json.dumps({**meta[1], "categories": merged}, ensure_ascii=False), meta[0]))
+    else:
+        add("meta", {"name": "", "date": "", "budget": "", "categories": merged})
+    db.commit()
+    res = {"ok": True, "created": created, "skipped": skipped}
+    if skipped_events:
+        res["skipped_events"] = skipped_events
+        res["note"] = "Укажи дату мероприятия, тогда добавится программа"
+    return web.json_response(res)
+
+
 async def index(_):
     return web.FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
@@ -286,6 +448,7 @@ async def main():
         web.get("/api/members", list_members),
         web.post("/api/items", add_item),
         web.post("/api/sos", sos_api),
+        web.post("/api/template", apply_template),
         web.patch("/api/items/{id}", patch_item),
         web.delete("/api/items/{id}", delete_item),
     ])
