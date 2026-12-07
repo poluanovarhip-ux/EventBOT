@@ -249,6 +249,40 @@ async def sos_cmd(m: Message, command: CommandObject):
         await m.answer(f"Подожди {e.wait} сек, SOS уже отправлен")
 
 
+@dp.message(Command("mytasks"))
+async def mytasks_cmd(m: Message):
+    if m.chat.type == "private":
+        await m.answer("Команда работает в чате мероприятия")
+        return
+    if not m.from_user:
+        return
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    mine = []
+    for (raw,) in db.execute("select data from items where kind='task' and chat_id=?", (m.chat.id,)).fetchall():
+        d = json.loads(raw)
+        if d.get("done") or str(d.get("who_id")) != str(m.from_user.id):
+            continue
+        mine.append(d)
+    if not mine:
+        await m.answer("Открытых задач на тебе нет")
+        return
+    mine.sort(key=lambda d: (not d.get("due"), str(d.get("due") or "")))
+    lines = []
+    for d in mine:
+        line = escape(d.get("title", ""))
+        due = str(d.get("due") or "")
+        if due:
+            try:
+                due_txt = datetime.strptime(due, "%Y-%m-%d").strftime("%d.%m")
+            except ValueError:
+                due_txt = due
+            line += " — срок " + escape(due_txt)
+            if due < today:
+                line += " (просрочено)"
+        lines.append(line)
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+
 async def reminder_loop():
     while True:
         await asyncio.sleep(30)
@@ -348,6 +382,34 @@ def _pre_event_text(chat, days_left):
             f"Гостей без ответа: {unanswered}")
 
 
+def digest_time_of(meta):
+    try:
+        return datetime.strptime(meta.get("digest_time") or "09:00", "%H:%M").time()
+    except (TypeError, ValueError, AttributeError):
+        return datetime.strptime("09:00", "%H:%M").time()
+
+
+def _overdue_by_assignee(chat, today):
+    result = {}
+    for (raw,) in db.execute("select data from items where chat_id=? and kind='task'", (chat,)).fetchall():
+        d = json.loads(raw)
+        due = str(d.get("due") or "")
+        if d.get("done") or not due or due >= today or not d.get("who_id"):
+            continue
+        who_id = int(d["who_id"])
+        entry = result.setdefault(who_id, (d.get("who") or "Ответственный", []))
+        entry[1].append(d)
+    return result
+
+
+def _overdue_text(who_id, who_name, tasks):
+    mention = f'<a href="tg://user?id={int(who_id)}">{escape(who_name)}</a>'
+    lines = []
+    for t in sorted(tasks, key=lambda x: str(x.get("due") or "")):
+        lines.append(f"• {escape(t.get('title', ''))} (срок {escape(str(t.get('due')))})")
+    return mention + ", у тебя просроченные задачи:\n" + "\n".join(lines)
+
+
 async def digest_loop():
     while True:
         await asyncio.sleep(60)
@@ -364,15 +426,18 @@ async def digest_loop():
                 event_date = datetime.strptime(meta.get("date") or "", "%Y-%m-%d").date()
                 now = datetime.now(TZ).replace(tzinfo=None)
                 today = now.strftime("%Y-%m-%d")
-                try:
-                    dt = datetime.strptime(meta.get("digest_time") or "09:00", "%H:%M").time()
-                except (TypeError, ValueError):
-                    dt = datetime.strptime("09:00", "%H:%M").time()
+                dt = digest_time_of(meta)
                 if now.time() < dt:
                     continue
                 if not was_sent(chat, "digest:" + today):
                     await bot.send_message(chat, _digest_text(chat, today), parse_mode="HTML")
                     mark_sent(chat, "digest:" + today)
+                for who_id, (who_name, tasks) in _overdue_by_assignee(chat, today).items():
+                    okey = f"overdue:{who_id}:{today}"
+                    if was_sent(chat, okey):
+                        continue
+                    await bot.send_message(chat, _overdue_text(who_id, who_name, tasks), parse_mode="HTML")
+                    mark_sent(chat, okey)
                 days_left = (event_date - now.date()).days
                 key = f"pre:{days_left}:{meta['date']}"
                 if days_left in (7, 3, 1) and not was_sent(chat, key):
