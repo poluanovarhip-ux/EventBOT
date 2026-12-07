@@ -141,7 +141,7 @@ zone(){
 },
 guest(){
  const g=of("guest"),c=s=>g.filter(x=>(x.status||"wait")===s).reduce((a,x)=>a+(+x.count||1),0);
- return `<h1>Гости</h1><div class="s">Придут ${c("yes")}, ждём ${c("wait")}, не придут ${c("no")}</div>`+
+ return `<h1>Гости</h1><div class="s">Придут ${c("yes")}, ждём ${c("wait")}, не придут ${c("no")}</div><button class="card" style="margin-top:10px" data-import="1">Импорт списком</button>`+
  g.map(x=>{const s=x.status||"wait";return row(x,{t:x.title,s:+x.count>1?"Человек: "+x.count:"",r:`<button class="chip ${s}" data-cycle="${x.id}">${ST[s]}</button>`})}).join("")||empty("Список гостей пуст");
 },
 vendor(){
@@ -233,6 +233,21 @@ async function doShift(){
  }catch(e){tg.showAlert("Не удалось сдвинуть программу")}
  finally{shiftBusy=false}
 }
+let importBusy=false;
+function openImport(){
+ sheet={kind:"import"};
+ $("#sheet").innerHTML=`<h1>Импорт гостей</h1><label for="f_text">Имена, по одному в строке. Формат: Имя +1 (число человек необязательно)</label><textarea id="f_text" rows="8" maxlength="4000" style="width:100%;padding:12px;margin-top:4px;border:1px solid var(--line);border-radius:10px;background:var(--sec);color:var(--fg);font:inherit;resize:vertical"></textarea>`;
+ $("#sheet").hidden=false;tg.MainButton.setText("Импортировать").show();render();
+}
+async function doImport(){
+ if(importBusy)return;
+ importBusy=true;
+ try{
+  const r=await api("POST","/guests/import",{text:$("#f_text").value});
+  tg.HapticFeedback?.notificationOccurred("success");tg.showAlert(`Добавлено: ${r.added}. Пропущено: ${r.skipped}`);closeSheet();load();
+ }catch(e){tg.showAlert("Не удалось импортировать. Попробуй ещё раз.")}
+ finally{importBusy=false}
+}
 async function sendSos(){
  if(sosBusy)return;sosBusy=true;
  try{
@@ -272,7 +287,7 @@ async function save(){
   tg.HapticFeedback?.notificationOccurred("success");closeSheet();load();
  }catch(e){tg.showAlert("Не удалось сохранить. Попробуй ещё раз.")}
 }
-tg.MainButton.onClick(()=>{if(sosMode)sendSos();else if(sheet?.kind==="shift")doShift();else sheet&&save()});
+tg.MainButton.onClick(()=>{if(sosMode)sendSos();else if(sheet?.kind==="shift")doShift();else if(sheet?.kind==="import")doImport();else sheet&&save()});
 tg.BackButton.onClick(()=>{if(sheet)closeSheet();else{view="more";render()}});
 
 document.addEventListener("click",async e=>{
@@ -281,6 +296,7 @@ document.addEventListener("click",async e=>{
  if(go){const k=go.dataset.go;if(k==="meta")openSheet("meta",meta().id?meta():null);else{view=k;render();scrollTo(0,0)}return}
  if(t.closest("[data-sos]"))return openSos();
  if(t.closest("[data-shift]"))return openShift();
+ if(t.closest("[data-import]"))return openImport();
  const tp=t.closest("[data-tpl]");if(tp)return applyTemplate(tp.dataset.tpl);
  if(t.closest("#add"))return openSheet(view);
  if(t.id==="del")return tg.showConfirm("Удалить?",async ok=>{if(ok){await api("DELETE","/items/"+sheet.item.id);closeSheet();load()}});

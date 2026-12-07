@@ -1,14 +1,14 @@
 """Бот + API для Mini App в одном процессе."""
-import asyncio, hashlib, hmac, json, os, sqlite3, time
+import asyncio, hashlib, hmac, json, os, re, sqlite3, time
 from datetime import datetime, timedelta
 from html import escape
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 TOKEN = os.environ["BOT_TOKEN"]
 BOT_USERNAME = os.environ["BOT_USERNAME"]
@@ -283,6 +283,49 @@ async def mytasks_cmd(m: Message):
     await m.answer("\n".join(lines), parse_mode="HTML")
 
 
+@dp.message(Command("rsvp"))
+async def rsvp_cmd(m: Message):
+    if m.chat.type == "private":
+        await m.answer("Команда работает в чате мероприятия")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Приду", callback_data="rsvp:yes:1"),
+        InlineKeyboardButton(text="Приду с +1", callback_data="rsvp:yes:2"),
+        InlineKeyboardButton(text="Не приду", callback_data="rsvp:no:1"),
+    ]])
+    await m.answer(escape("Придёшь на мероприятие?"), parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("rsvp:"))
+async def rsvp_cb(cb: CallbackQuery):
+    parts = (cb.data or "").split(":")
+    if len(parts) != 3 or parts[1] not in ("yes", "no") or parts[2] not in ("1", "2"):
+        await cb.answer("Не удалось записать ответ")
+        return
+    user = cb.from_user
+    if not cb.message or not user or user.is_bot:
+        await cb.answer("Не удалось записать ответ")
+        return
+    status, count = parts[1], int(parts[2])
+    chat, uid, name = cb.message.chat.id, user.id, full_name(user) or str(user.id)
+    remember(chat, uid, name, user.username or "")
+    found = None
+    for id_, raw in db.execute("select id, data from items where chat_id=? and kind='guest'", (chat,)).fetchall():
+        d = json.loads(raw)
+        if str(d.get("user_id")) == str(uid):
+            found = (id_, d)
+            break
+    if found:
+        data = {**found[1], "title": name, "count": count, "status": status}
+        db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), found[0]))
+    else:
+        data = {"title": name, "count": count, "status": status, "user_id": uid, "source": "rsvp"}
+        db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
+                   (chat, "guest", json.dumps(data, ensure_ascii=False)))
+    db.commit()
+    await cb.answer("Записали")
+
+
 async def reminder_loop():
     while True:
         await asyncio.sleep(30)
@@ -526,6 +569,45 @@ async def delete_item(request):
     return web.json_response({"ok": True})
 
 
+async def import_guests(request):
+    chat = await chat_of(request)
+    try:
+        text = (await request.json()).get("text")
+    except Exception:
+        raise web.HTTPBadRequest()
+    if not isinstance(text, str) or len(text) > 4000:
+        raise web.HTTPBadRequest()
+    existing = set()
+    for (raw,) in db.execute("select data from items where chat_id=? and kind='guest'", (chat,)).fetchall():
+        existing.add(str(json.loads(raw).get("title", "")).strip().lower())
+    added = skipped = 0
+    names = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if names >= 200:
+            break
+        names += 1
+        count = 1
+        mt = re.match(r"^(.*?)\s*\+\s*(\d+)$", line)
+        if mt and 1 <= int(mt.group(2)) <= 10:
+            line, count = mt.group(1), int(mt.group(2)) + 1  # "+1" значит гость и ещё один человек
+        name = line.strip()[:100].strip()
+        if not name:
+            continue
+        if name.lower() in existing:
+            skipped += 1
+            continue
+        existing.add(name.lower())
+        db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
+                   (chat, "guest", json.dumps({"title": name, "count": count, "status": "wait", "source": "import"},
+                                              ensure_ascii=False)))
+        added += 1
+    db.commit()
+    return web.json_response({"ok": True, "added": added, "skipped": skipped})
+
+
 async def sos_api(request):
     chat = await chat_of(request)
     try:
@@ -680,6 +762,7 @@ async def main():
         web.post("/api/sos", sos_api),
         web.post("/api/template", apply_template),
         web.post("/api/shift", shift_api),
+        web.post("/api/guests/import", import_guests),
         web.patch("/api/items/{id}", patch_item),
         web.delete("/api/items/{id}", delete_item),
     ])
