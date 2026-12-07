@@ -67,7 +67,7 @@ const K={
  guest:{add:"Гость",f:[["title","Имя","text",1],["count","Сколько человек","number"]]},
  vendor:{add:"Подрядчик",f:[["title","Название","text",1],["role","Что делает (звук, фото, кейтеринг)"],["contact","Телефон или @ник"]]},
  track:{add:"Трек",f:[["title","Трек","text",1],["url","Ссылка","url"],["block","Блок","text",0,"blocks"]]},
- meta:{add:"Данные мероприятия",f:[["name","Название","text",1],["date","Дата","date"],["budget","Общий бюджет","number"],["cur","Валюта (₽, €, $)"]]},
+ meta:{add:"Данные мероприятия",f:[["name","Название","text",1],["date","Дата","date"],["budget","Общий бюджет","number"],["cur","Валюта (₽, €, $)"],["digest_time","Время утренней сводки (ЧЧ:ММ, по умолчанию 09:00)","text"]]},
 };
 const of=k=>items.filter(i=>i.kind===k),meta=()=>of("meta")[0]||{};
 const sum=a=>a.reduce((s,x)=>s+(+x.amount||0),0);
