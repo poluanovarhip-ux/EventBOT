@@ -31,6 +31,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--btn);margin:0}
 .amt{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .empty{color:var(--hint);text-align:center;padding:40px 8px}
 .alert{background:color-mix(in srgb,var(--bad) 12%,transparent);color:var(--bad);border-radius:12px;padding:12px;margin-top:14px;width:100%;border:0;font:inherit;text-align:left}
+.sos{background:var(--bad);color:#fff;border:0;border-radius:12px;padding:14px;margin-top:14px;width:100%;font:inherit;font-weight:700;letter-spacing:.04em}
 a{color:var(--link)}
 nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bg);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
 nav button{flex:1;border:0;background:none;padding:14px 0;font:inherit;font-size:12px;color:var(--hint)}
@@ -54,7 +55,7 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--link);outline-o
 const tg=Telegram.WebApp;tg.ready();tg.expand();
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-let members=[],items=[],view="home",sheet=null;
+let members=[],items=[],view="home",sheet=null,sosMode=false,sosBusy=false;
 const SUB=["zone","guest","vendor","track"];
 const NAV=[["home","Главная"],["event","Программа"],["task","Задачи"],["expense","Бюджет"],["more","Ещё"]];
 const K={
@@ -90,6 +91,7 @@ home(){
  const hot=t.filter(x=>!x.done).sort((a,b)=>(a.due||"9").localeCompare(b.due||"9")).slice(0,3);
  return `<h1>${esc(m.name||"Новое мероприятие")}</h1>
  <div class="s">${m.date?dfmt(m.date)+", "+(days>0?`через ${days} дн.`:days===0?"сегодня":"уже прошло"):"Укажи дату и бюджет в разделе «Ещё»"}</div>
+ <button class="sos" data-sos="1">SOS</button>
  ${free?`<button class="alert" data-go="zone">Зоны без ответственного: ${free}</button>`:""}
  <div class="grid">
   <button class="card" data-go="task"><span class="s">Задачи</span><b>${done} из ${t.length}</b>${bar(t.length&&done/t.length*100)}</button>
@@ -183,7 +185,25 @@ async function openSheet(kind,item){
   +(item&&kind!=="meta"?'<button class="del" id="del">Удалить</button>':"");
  $("#sheet").hidden=false;tg.MainButton.setText("Сохранить").show();render();
 }
-function closeSheet(){sheet=null;$("#sheet").hidden=true;tg.MainButton.hide();render()}
+function closeSheet(){sheet=null;sosMode=false;$("#sheet").hidden=true;tg.MainButton.hide();render()}
+function openSos(){
+ const z=of("zone").filter(x=>x.title);
+ sheet={kind:"sos"};sosMode=true;
+ $("#sheet").innerHTML=`<h1>SOS</h1>`+(z.length?`<label for="f_zone">Зона</label><select id="f_zone">${z.map(x=>`<option value="${esc(x.title)}">${esc(x.title)}</option>`).join("")}</select>
+  <label for="f_text">Что случилось (необязательно)</label><input id="f_text" type="text" maxlength="200">`:`<div class="empty">Сначала добавь зоны в разделе «Ещё»</div>`);
+ $("#sheet").hidden=false;
+ z.length?tg.MainButton.setText("Отправить SOS").show():tg.MainButton.hide();
+ render();
+}
+async function sendSos(){
+ if(sosBusy)return;sosBusy=true;
+ try{
+  await api("POST","/sos",{zone:$("#f_zone").value,text:$("#f_text").value.trim()});
+  tg.HapticFeedback?.notificationOccurred("success");closeSheet();tg.showAlert("SOS отправлен в чат");
+ }catch(e){
+  tg.showAlert(/limited/.test(e.message)?"Подожди немного, SOS уже отправлен":"Не удалось отправить SOS. Попробуй ещё раз.");
+ }finally{sosBusy=false}
+}
 async function save(){
  const {kind,item}=sheet,d={};
  for(const [k,l,t,r] of K[kind].f){
@@ -205,13 +225,14 @@ async function save(){
   tg.HapticFeedback?.notificationOccurred("success");closeSheet();load();
  }catch(e){tg.showAlert("Не удалось сохранить. Попробуй ещё раз.")}
 }
-tg.MainButton.onClick(()=>sheet&&save());
+tg.MainButton.onClick(()=>{if(sosMode)sendSos();else sheet&&save()});
 tg.BackButton.onClick(()=>{if(sheet)closeSheet();else{view="more";render()}});
 
 document.addEventListener("click",async e=>{
  const t=e.target;
  const go=t.closest("[data-go]");
  if(go){const k=go.dataset.go;if(k==="meta")openSheet("meta",meta().id?meta():null);else{view=k;render();scrollTo(0,0)}return}
+ if(t.closest("[data-sos]"))return openSos();
  if(t.closest("#add"))return openSheet(view);
  if(t.id==="del")return tg.showConfirm("Удалить?",async ok=>{if(ok){await api("DELETE","/items/"+sheet.item.id);closeSheet();load()}});
  const tog=t.closest("[data-tog]"),cyc=t.closest("[data-cycle]");

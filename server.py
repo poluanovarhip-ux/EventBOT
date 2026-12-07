@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -80,6 +80,73 @@ async def open_panel(m: Message):
     url = f"https://t.me/{BOT_USERNAME}/{APP_SHORT}?startapp={m.chat.id}"
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть панель", url=url)]])
     await m.answer("Панель мероприятия: расписание, зоны, музыка, задачи", reply_markup=kb)
+
+
+SOS_PAUSE = 60
+SOS_DEFAULT = "Нужна помощь"
+sos_last: dict[tuple, float] = {}  # (chat_id, user_id) -> time.monotonic() последнего SOS
+
+
+class SosLimited(Exception):
+    def __init__(self, wait):
+        self.wait = wait
+
+
+def zones_of(chat_id):
+    rows = db.execute("select data from items where chat_id=? and kind='zone'", (chat_id,)).fetchall()
+    return [json.loads(r[0]) for r in rows]
+
+
+def mention(uid, name):
+    return f'<a href="tg://user?id={int(uid)}">{escape(name)}</a>'
+
+
+async def send_sos(chat_id: int, sender_id: int, sender_name: str, zone_title: str, text: str) -> None:
+    key = (chat_id, sender_id)
+    wait = SOS_PAUSE - (time.monotonic() - sos_last.get(key, -SOS_PAUSE))
+    if wait > 0:
+        raise SosLimited(int(wait) + 1)
+    sos_last[key] = time.monotonic()
+    zone = next((z for z in zones_of(chat_id) if z.get("title", "").lower() == zone_title.lower()), {})
+    title = zone.get("title") or zone_title
+    if zone.get("who_id"):
+        line = "Ответственный: " + mention(zone["who_id"], zone.get("who") or "ответственный")
+    elif zone.get("who"):
+        line = "Ответственный: " + escape(zone["who"])
+    else:
+        admins = []
+        try:
+            for a in await bot.get_chat_administrators(chat_id):
+                if not a.user.is_bot:
+                    admins.append(mention(a.user.id, full_name(a.user)))
+        except Exception as e:
+            print("sos admins error:", e)
+        line = "Ответственного нет, зову админов: " + ", ".join(admins) if admins else "Ответственного нет"
+    await bot.send_message(
+        chat_id, f"🆘 SOS · {escape(title)}\n{escape(text)}\nОт: {escape(sender_name)}\n{line}",
+        parse_mode="HTML")
+
+
+@dp.message(Command("sos"))
+async def sos_cmd(m: Message, command: CommandObject):
+    if m.chat.type == "private":
+        await m.answer("SOS работает только в чате мероприятия")
+        return
+    if not m.from_user:
+        return
+    args = (command.args or "").strip()
+    titles = [z["title"] for z in zones_of(m.chat.id) if z.get("title")]
+    hit = [t for t in titles if args.lower() == t.lower() or args.lower().startswith(t.lower() + " ")]
+    if not hit:
+        hint = "Зоны: " + ", ".join(titles) if titles else "Зон пока нет"
+        await m.answer(escape("Укажи зону из списка: /sos <зона> <текст>") + "\n" + escape(hint), parse_mode="HTML")
+        return
+    zone = max(hit, key=len)
+    text = args[len(zone):].strip()[:200] or SOS_DEFAULT
+    try:
+        await send_sos(m.chat.id, m.from_user.id, full_name(m.from_user), zone, text)
+    except SosLimited as e:
+        await m.answer(f"Подожди {e.wait} сек, SOS уже отправлен")
 
 
 async def reminder_loop():
@@ -188,6 +255,25 @@ async def delete_item(request):
     return web.json_response({"ok": True})
 
 
+async def sos_api(request):
+    chat = await chat_of(request)
+    try:
+        body = await request.json()
+        zone = str(body.get("zone", "")).strip()
+        text = str(body.get("text") or "").strip()[:200] or SOS_DEFAULT
+        user = json.loads(parse_init_data(request.headers.get("X-Init-Data", ""))["user"])
+    except Exception:
+        raise web.HTTPBadRequest()
+    if not any(z.get("title", "").lower() == zone.lower() for z in zones_of(chat)):
+        raise web.HTTPBadRequest()
+    name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")])) or str(user["id"])
+    try:
+        await send_sos(chat, user["id"], name, zone, text)
+    except SosLimited as e:
+        return web.json_response({"error": "limited", "wait": e.wait}, status=429)
+    return web.json_response({"ok": True})
+
+
 async def index(_):
     return web.FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
@@ -199,6 +285,7 @@ async def main():
         web.get("/api/items", list_items),
         web.get("/api/members", list_members),
         web.post("/api/items", add_item),
+        web.post("/api/sos", sos_api),
         web.patch("/api/items/{id}", patch_item),
         web.delete("/api/items/{id}", delete_item),
     ])
