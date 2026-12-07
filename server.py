@@ -617,6 +617,55 @@ async def apply_template(request):
     return web.json_response(res)
 
 
+async def shift_api(request):
+    chat = await chat_of(request)
+    try:
+        body = await request.json()
+        minutes, mode, item_id = body.get("minutes"), body.get("mode"), body.get("item_id")
+    except Exception:
+        raise web.HTTPBadRequest()
+    if type(minutes) is not int or minutes == 0 or not -180 <= minutes <= 180:
+        raise web.HTTPBadRequest()
+    if mode not in ("all", "one"):
+        raise web.HTTPBadRequest()
+    if item_id is not None and type(item_id) is not int:
+        raise web.HTTPBadRequest()
+    if mode == "one" and item_id is None:
+        raise web.HTTPBadRequest()
+    rows = db.execute("select id, data from items where chat_id=? and kind='event'", (chat,)).fetchall()
+    events = sorted(((i, json.loads(d)) for i, d in rows), key=lambda r: str(r[1].get("start", "")))
+    if item_id is not None and not any(i == item_id for i, _ in events):
+        raise web.HTTPNotFound()
+    if mode == "one":
+        targets = [r for r in events if r[0] == item_id]
+    elif item_id is not None:
+        pos = next(n for n, r in enumerate(events) if r[0] == item_id)
+        targets = events[pos:]
+    else:
+        now = datetime.now(TZ).strftime("%Y-%m-%dT%H:%M")
+        targets = [r for r in events if str(r[1].get("start", "")) >= now]
+    delta = timedelta(minutes=minutes)
+    changed = []
+    for i, data in targets:
+        try:
+            new = (datetime.fromisoformat(data["start"]) + delta).strftime("%Y-%m-%dT%H:%M")
+        except (KeyError, ValueError, TypeError):
+            continue
+        data["start"] = new
+        data["notified"] = False
+        db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), i))
+        changed.append(data)
+    db.commit()
+    if changed:
+        lines = [f"{escape(d['start'][11:16])} — {escape(str(d.get('title', '')))}" for d in changed]
+        text = f"Программа сдвинута на {minutes} мин:\n" + "\n".join(lines)
+        try:
+            await bot.send_message(chat, text, parse_mode="HTML")
+        except Exception as e:
+            print("shift message error:", e)
+    return web.json_response({"ok": True, "changed": len(changed)})
+
+
 async def index(_):
     return web.FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
@@ -630,6 +679,7 @@ async def main():
         web.post("/api/items", add_item),
         web.post("/api/sos", sos_api),
         web.post("/api/template", apply_template),
+        web.post("/api/shift", shift_api),
         web.patch("/api/items/{id}", patch_item),
         web.delete("/api/items/{id}", delete_item),
     ])

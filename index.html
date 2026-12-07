@@ -101,6 +101,7 @@ home(){
   <button class="card" data-go="guest"><span class="s">Придут гости</span><b>${yes}</b></button>
   <button class="card" data-go="zone"><span class="s">Зоны</span><b>${z.length-free} из ${z.length}</b></button>
  </div>
+ ${liveBlock()}
  <h2>Дальше по программе</h2>${next.map(e=>row(e,{l:`<div class="tm">${e.start.slice(11,16)}</div>`,t:e.title,s:sub(e.zone,e.who)})).join("")||empty("Программа пока пустая")}
  <h2>Нужно сделать</h2>${hot.map(taskRow).join("")||empty("Всё сделано")}`;
 },
@@ -112,7 +113,7 @@ event(){
   if(e.start.slice(0,10)!==d){d=e.start.slice(0,10);h+=`<h2>${dfmt(d,{weekday:"long",day:"numeric",month:"long"})}</h2>`}
   h+=row(e,{c:e===cur?"now":"",l:`<div class="tm">${e.start.slice(11,16)}</div>`,t:e.title,s:sub(e.zone,e.who)+(e===cur?" · идёт сейчас":"")});
  }
- return `<h1>Программа</h1>${h||empty("Добавь первый пункт программы кнопкой +")}`;
+ return `<h1>Программа</h1><button class="card" style="margin-top:10px" data-shift="1">Сдвинуть программу</button>${h||empty("Добавь первый пункт программы кнопкой +")}`;
 },
 task(){
  const l=of("task").sort((a,b)=>(a.done?1:0)-(b.done?1:0)||(a.due||"9").localeCompare(b.due||"9"));
@@ -152,6 +153,18 @@ track(){
   h+=row(x,{t:x.title,r:/^https?:\/\//.test(x.url||"")?`<a href="${esc(x.url)}">Слушать</a>`:""})}
  return `<h1>Музыка</h1>${h||empty("Плейлист пуст. Добавь ссылки на треки")}`;
 }};
+function liveBlock(){
+ const n=nowISO(),day=n.slice(0,10);
+ const l=of("event").filter(e=>e.start&&e.start.slice(0,10)===day).sort((a,b)=>a.start.localeCompare(b.start));
+ if(!l.length)return "";
+ const cur=[...l].reverse().find(e=>e.start<=n),nx=l.find(e=>e.start>n);
+ const line=(lb,e)=>`<div class="s" style="margin-top:8px">${lb}</div><div class="t"><b style="display:inline;font-size:16px">${e.start.slice(11,16)}</b> ${esc(e.title)}</div>`;
+ const left=nx?`До следующего: ${Math.ceil((new Date(nx.start)-new Date(n))/6e4)} мин`:"Программа на сегодня закончилась";
+ return `<div class="card" style="margin-top:14px"><b style="font-size:16px;margin:0">Сейчас идёт</b>
+  ${cur?line("Сейчас",cur):""}${nx?line("Дальше",nx):""}
+  <div class="s" style="margin-top:8px">${left}</div>
+  <div style="display:flex;gap:8px;margin-top:10px"><button class="sos" style="margin:0;flex:1" data-sos="1">SOS</button><button class="card" style="margin:0;flex:1;text-align:center;background:var(--bg)" data-shift="1">Сдвинуть программу</button></div></div>`;
+}
 function taskRow(x){
  const late=!x.done&&x.due&&x.due<nowISO().slice(0,10);
  return row(x,{c:x.done?"done":"",l:`<input type="checkbox" data-tog="${x.id}" data-f="done" ${x.done?"checked":""} aria-label="Готово">`,t:x.title,s:sub(x.who)+(x.due?`${x.who?", ":""}<span class="${late?"bad":""}">до ${dfmt(x.due)}</span>`:"")});
@@ -197,6 +210,29 @@ function openSos(){
  z.length?tg.MainButton.setText("Отправить SOS").show():tg.MainButton.hide();
  render();
 }
+let shiftBusy=false;
+function openShift(){
+ const l=of("event").sort((a,b)=>a.start.localeCompare(b.start)),n=nowISO();
+ const first=(l.find(e=>e.start>=n)||l[0]||{}).id;
+ sheet={kind:"shift"};
+ $("#sheet").innerHTML=`<h1>Сдвинуть программу</h1>`+(l.length?`<label for="f_min">На сколько минут</label><input id="f_min" type="number" inputmode="numeric" min="-180" max="180" step="1" value="15">
+  <label for="f_mode">Что сдвинуть</label><select id="f_mode" onchange="$('#f_item_w').hidden=this.value!=='one'"><option value="all">Все следующие пункты</option><option value="one">Только этот пункт</option></select>
+  <div id="f_item_w" hidden><label for="f_item">Какой пункт</label><select id="f_item">${l.map(e=>`<option value="${e.id}" ${e.id===first?"selected":""}>${esc(dfmt(e.start.slice(0,10),{day:"numeric",month:"short"}))}, ${e.start.slice(11,16)} ${esc(e.title)}</option>`).join("")}</select></div>`:`<div class="empty">Сначала добавь пункты программы</div>`);
+ $("#sheet").hidden=false;
+ l.length?tg.MainButton.setText("Сдвинуть").show():tg.MainButton.hide();
+ render();
+}
+async function doShift(){
+ if(shiftBusy)return;
+ const min=parseInt($("#f_min").value,10),mode=$("#f_mode").value;
+ if(!(min>=-180&&min<=180)||min===0)return tg.showAlert("Укажи число минут от -180 до 180, кроме нуля");
+ shiftBusy=true;
+ try{
+  await api("POST","/shift",mode==="one"?{minutes:min,mode,item_id:+$("#f_item").value}:{minutes:min,mode});
+  tg.HapticFeedback?.notificationOccurred("success");tg.showAlert("Программа сдвинута");closeSheet();load();
+ }catch(e){tg.showAlert("Не удалось сдвинуть программу")}
+ finally{shiftBusy=false}
+}
 async function sendSos(){
  if(sosBusy)return;sosBusy=true;
  try{
@@ -236,7 +272,7 @@ async function save(){
   tg.HapticFeedback?.notificationOccurred("success");closeSheet();load();
  }catch(e){tg.showAlert("Не удалось сохранить. Попробуй ещё раз.")}
 }
-tg.MainButton.onClick(()=>{if(sosMode)sendSos();else sheet&&save()});
+tg.MainButton.onClick(()=>{if(sosMode)sendSos();else if(sheet?.kind==="shift")doShift();else sheet&&save()});
 tg.BackButton.onClick(()=>{if(sheet)closeSheet();else{view="more";render()}});
 
 document.addEventListener("click",async e=>{
@@ -244,6 +280,7 @@ document.addEventListener("click",async e=>{
  const go=t.closest("[data-go]");
  if(go){const k=go.dataset.go;if(k==="meta")openSheet("meta",meta().id?meta():null);else{view=k;render();scrollTo(0,0)}return}
  if(t.closest("[data-sos]"))return openSos();
+ if(t.closest("[data-shift]"))return openShift();
  const tp=t.closest("[data-tpl]");if(tp)return applyTemplate(tp.dataset.tpl);
  if(t.closest("#add"))return openSheet(view);
  if(t.id==="del")return tg.showConfirm("Удалить?",async ok=>{if(ok){await api("DELETE","/items/"+sheet.item.id);closeSheet();load()}});
