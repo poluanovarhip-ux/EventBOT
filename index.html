@@ -116,7 +116,7 @@ const K={
  guest:{add:"Гость",f:[["title","Имя","text",1],["count","Сколько человек всего","number"],["kids","Из них детей","number"],["paid_sum","Сколько денег сдано","number"]]},
  vendor:{add:"Подрядчик",f:[["title","Название","text",1],["role","Что делает (звук, фото, кейтеринг)"],["contact","Телефон или @ник"]]},
  track:{add:"Трек",f:[["title","Трек","text",1],["url","Ссылка","url"],["block","Блок","text",0,"blocks"]]},
- meta:{add:"Данные мероприятия",f:[["name","Название","text",1],["date","Дата","date"],["budget_mode","Откуда брать бюджет","select",0,[["manual","Задаю сам"],["collected","Из сданных денег"]]],["budget","Общий бюджет (если задаёшь сам)","number"],["fee_adult","Взнос с взрослого","number"],["fee_child","Взнос с ребёнка","number"],["cur","Валюта (₽, €, $, BYN)"],["icon","Иконка мероприятия (эмодзи)"],["digest_time","Время утренней сводки (ЧЧ:ММ, по умолчанию 09:00)","text"]]},
+ meta:{add:"Данные мероприятия",f:[["name","Название","text",1],["date","Дата","date"],["guest_limit","Лимит гостей (всего человек, с детьми)","number"],["budget_mode","Откуда брать бюджет","select",0,[["manual","Задаю сам"],["collected","Из сданных денег"]]],["budget","Общий бюджет (если задаёшь сам)","number"],["fee_adult","Взнос с взрослого","number"],["fee_child","Взнос с ребёнка","number"],["cur","Валюта (₽, €, $, BYN)"],["icon","Иконка мероприятия (эмодзи)"],["digest_time","Время утренней сводки (ЧЧ:ММ, по умолчанию 09:00)","text"]]},
 };
 const of=k=>items.filter(i=>i.kind===k),meta=()=>of("meta")[0]||{};
 const sum=a=>a.reduce((s,x)=>s+(+x.amount||0),0);
@@ -130,6 +130,13 @@ const isPaid=g=>feePaid(g)>0&&feePaid(g)>=feeDue(g)-.005;
 const isDebtor=g=>feeDue(g)>0&&!isPaid(g);
 const collected=()=>of("guest").reduce((s,g)=>s+feePaid(g),0);
 const fromFees=()=>meta().budget_mode==="collected";
+const guestLimit=()=>+meta().guest_limit||0;
+const yesPeople=()=>ppl(of("guest").filter(x=>x.status==="yes"));
+function limitBlock(){
+ const l=guestLimit(),y=yesPeople();
+ if(!l)return me.admin?'<button class="btn2 mt" data-meta="1">Задать лимит гостей</button>':"";
+ return `<div class="card mt"><div class="rd"><span class="s">Занято мест</span><b>${y} из ${l}</b></div>${bar(y/l*100,y>l)}<div class="s mt ${y>l?"bad":""}">${y>l?"Лимит превышен на "+(y-l):y===l?"Мест больше нет":"Свободно: "+(l-y)}</div></div>`;
+}
 const budget=()=>fromFees()?collected():+meta().budget||0;
 const hasBudget=()=>fromFees()||budget()>0;
 const fieldsOf=kind=>K[kind].f.filter(f=>f[0]!=="paid_sum"||me.admin);
@@ -233,7 +240,7 @@ home(){
  <div class="grid">
   ${stat("prep:tasks","task","Задачи",`${done} / ${t.length}`)}
   ${stat("prep:zones","layers","Зоны",`${z.length-free} / ${z.length}`)}
-  ${stat("people:guests","users","Гости",`${yes} / ${all}`)}
+  ${stat("people:guests","users","Гости",`${yes} / ${all}`,guestLimit()?`<span class="s ${yes>guestLimit()?"bad":""}">лимит ${guestLimit()}</span>`:"")}
   ${stat("money","wallet","Бюджет",money(plan),hasBudget()?`<span class="s">из ${money(bud)}</span>`:"")}
  </div>
  ${att.length?`<div class="card att mt"><div class="rd"><b style="margin:0;font-size:17px">Требует внимания</b><span class="badge">${att.length}</span></div>${att.map(([k,n])=>`<div class="arow" data-att="${k}" role="button" tabindex="0">${tile("alert","red")}<span class="b t">${n}</span>${ico("chev",18)}</div>`).join("")}</div>`:""}
@@ -300,7 +307,7 @@ people(){
  }else if(ui.people==="guests"){
   const g=of("guest"),c=s=>ppl(g.filter(x=>(x.status||"wait")===s));
   const cnt=`<div class="grid" style="grid-template-columns:1fr 1fr 1fr"><div class="card"><span class="s">Подтвердили</span><b class="ok">${c("yes")}</b></div><div class="card"><span class="s">Ожидают</span><b class="warnc">${c("wait")}</b></div><div class="card"><span class="s">Отказались</span><b class="bad">${c("no")}</b></div></div>`;
-  h=seg("gsub",[["list","Список"],["stats","Статистика"]])+cnt;
+  h=seg("gsub",[["list","Список"],["stats","Статистика"]])+cnt+limitBlock();
   if(ui.gsub==="stats"){const all=ppl(g);h+=`<div class="card mt"><div class="rd"><span class="s">Подтвердили</span><b>${all?Math.round(c("yes")/all*100):0}%</b></div>${bar(all&&c("yes")/all*100)}<div class="s mt">Всего человек: ${all}. Ответили: ${all-c("wait")}</div></div>`}
   else h+=pollsBlock()+`<button class="card mt" data-import="1">Импорт списком</button>`+(me.admin?`<button class="card mt" data-xlsx="1">Загрузить из Excel</button>`:"")+(g.map(x=>{const s=x.status||"wait";return row(x,{l:av(x.user_id,x.title),t:x.title,s:+x.count>1?"Человек: "+x.count:"",r:`<button class="chip sm ${s}" data-cycle="${x.id}">${ico(s==="yes"?"check":s==="no"?"x":"hour",16)}${ST[s]}</button>`})}).join("")||empty("Список гостей пуст"));
  }else{
@@ -639,6 +646,8 @@ document.addEventListener("click",async e=>{
  if(tog||cyc||pay){
   const el=tog||cyc||pay,it=items.find(i=>i.id==(el.dataset.tog||el.dataset.cycle||el.dataset.pay));
   const patch=tog?{done:tog.checked}:pay?{paid:!it.paid}:{status:{wait:"yes",yes:"no",no:"wait"}[it.status||"wait"]};
+  /* мест нет: участник пропускает «придёт», админ может превысить лимит */
+  if(cyc&&!me.admin&&patch.status==="yes"&&guestLimit()&&yesPeople()+(+it.count||1)>guestLimit())patch.status="no";
   if(tog){it.done=patch.done;it.status=patch.done?"done":(it.status==="done"?"new":it.status)}
   else if(pay)it.paid=patch.paid;else it.status=patch.status;
   render();
