@@ -1,4 +1,3 @@
-
 """Бот + API для Mini App в одном процессе."""
 import asyncio, hashlib, hmac, json, math, os, re, sqlite3, time
 from io import BytesIO
@@ -183,6 +182,43 @@ async def on_member(ev: ChatMemberUpdated):
         remember(ev.chat.id, u.id, full_name(u), u.username)
 
 
+PANEL_TEXT = "Панель мероприятия: расписание, зоны, музыка, задачи"
+
+
+def panel_kb(chat_id):
+    url = f"https://t.me/{BOT_USERNAME}/{APP_SHORT}?startapp={chat_id}"
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть панель", url=url)]])
+
+
+async def pin_panel(chat_id, message_id):
+    try:
+        await bot.pin_chat_message(chat_id, message_id, disable_notification=True)
+    except Exception as e:  # нет права закреплять
+        print("panel pin error:", e)
+
+
+@dp.my_chat_member()
+async def on_bot_status(ev: ChatMemberUpdated):
+    """Бота добавили в группу: шлём кнопку панели и закрепляем. Дали админку позже: закрепляем её же."""
+    if ev.chat.type not in ("group", "supergroup"):
+        return
+    chat = ev.chat.id
+    old, new = ev.old_chat_member.status, ev.new_chat_member.status
+    if new in ("left", "kicked"):
+        db.execute("delete from sent_marks where chat_id=? and key like 'panel:%'", (chat,))
+        db.commit()
+        return
+    row = db.execute("select key from sent_marks where chat_id=? and key like 'panel:%'", (chat,)).fetchone()
+    if old in ("left", "kicked"):
+        msg = await bot.send_message(chat, PANEL_TEXT, reply_markup=panel_kb(chat))
+        db.execute("delete from sent_marks where chat_id=? and key like 'panel:%'", (chat,))
+        mark_sent(chat, f"panel:{msg.message_id}")
+        if new == "administrator":
+            await pin_panel(chat, msg.message_id)
+    elif new == "administrator" and old != "administrator" and row:
+        await pin_panel(chat, int(row[0].split(":")[1]))
+
+
 @dp.message(Command("start", "app"))
 async def open_panel(m: Message):
     if m.chat.type == "private":
@@ -190,9 +226,7 @@ async def open_panel(m: Message):
             allow_dm(m.from_user.id)
         await m.answer("Добавь меня в чат мероприятия и напиши там /app. Теперь я смогу присылать тебе назначенные задачи")
         return
-    url = f"https://t.me/{BOT_USERNAME}/{APP_SHORT}?startapp={m.chat.id}"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть панель", url=url)]])
-    await m.answer("Панель мероприятия: расписание, зоны, музыка, задачи", reply_markup=kb)
+    await m.answer(PANEL_TEXT, reply_markup=panel_kb(m.chat.id))
 
 
 SOS_PAUSE = 60
@@ -296,6 +330,33 @@ async def mytasks_cmd(m: Message):
     await m.answer("\n".join(lines), parse_mode="HTML")
 
 
+def people(d):
+    try:
+        return max(int(d.get("count") or 1), 1)
+    except (TypeError, ValueError, OverflowError):
+        return 1
+
+
+def fits_limit(chat, data, old=None, item_id=None):
+    """Можно ли записать data как «придёт», не превысив лимит гостей. Уменьшать число людей можно всегда."""
+    if data.get("status") != "yes":
+        return True
+    if old and old.get("status") == "yes" and people(data) <= people(old):
+        return True
+    limit, taken = 0, 0
+    for id_, kind, raw in db.execute(
+            "select id, kind, data from items where chat_id=? and kind in ('meta','guest') order by id", (chat,)).fetchall():
+        d = json.loads(raw)
+        if kind == "meta":
+            limit = limit or int(d.get("guest_limit") or 0)
+        elif d.get("status") == "yes" and id_ != item_id:
+            taken += people(d)
+    return not limit or taken + people(data) <= limit
+
+
+NO_PLACES = "Свободных мест не хватает, лимит гостей достигнут"
+
+
 @dp.message(Command("rsvp"))
 async def rsvp_cmd(m: Message):
     if m.chat.type == "private":
@@ -328,6 +389,9 @@ async def rsvp_cb(cb: CallbackQuery):
         if str(d.get("user_id")) == str(uid):
             found = (id_, d)
             break
+    if not fits_limit(chat, {"status": status, "count": count}, found and found[1], found and found[0]):
+        await cb.answer(NO_PLACES, show_alert=True)
+        return
     if found:
         data = {**found[1], "title": name, "count": count, "status": status, "manual": False}
         db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), found[0]))
@@ -514,10 +578,14 @@ def apply_vote(chat, poll_id, uid, name, status, count):
         if str(d.get("user_id")) == str(uid):
             if d.get("manual"):
                 return
+            if not fits_limit(chat, {"status": status, "count": count}, d, id_):
+                status = "wait"
             d.update(status=status, count=count, source="poll", poll_id=poll_id)
             db.execute("update items set data=? where id=?", (json.dumps(d, ensure_ascii=False), id_))
             db.commit()
             return
+    if not fits_limit(chat, {"status": status, "count": count}):
+        status = "wait"
     d = {"title": name, "count": count, "status": status, "user_id": uid, "source": "poll", "poll_id": poll_id}
     db.execute("insert into items(chat_id, kind, data) values(?,?,?)", (chat, "guest", json.dumps(d, ensure_ascii=False)))
     db.commit()
@@ -925,7 +993,7 @@ def check_money(kind, data, patch, admin):
     """Проверяем деньги и число людей. Кто сколько сдал, отмечают только админы."""
     if kind == "guest" and "paid_sum" in patch and not admin:
         raise forbid("Отмечать, кто сдал деньги, могут только админы чата")
-    fields = {"guest": ("paid_sum", "kids"), "meta": ("fee_adult", "fee_child", "budget")}.get(kind, ())
+    fields = {"guest": ("paid_sum", "kids"), "meta": ("fee_adult", "fee_child", "budget", "guest_limit")}.get(kind, ())
     for k in fields:
         v = patch.get(k)
         if v in (None, ""):
@@ -1103,6 +1171,8 @@ async def add_item(request):
     if kind == "meta" and not await is_admin(chat, uid):
         raise forbid()
     check_money(kind, body, body, await is_admin(chat, uid))
+    if kind == "guest" and not await is_admin(chat, uid) and not fits_limit(chat, body):
+        raise web.HTTPBadRequest(text=NO_PLACES)
     body = norm(kind, {**{k: v for k, v in body.items() if k != "created_by"}, "created_by": uid}, body)
     cur = db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
                      (chat, kind, json.dumps(body, ensure_ascii=False)))
@@ -1122,6 +1192,8 @@ async def patch_item(request):
         raise forbid()
     data = norm(kind, {**old, **patch}, patch)
     check_money(kind, data, patch, await is_admin(chat, request["uid"]))
+    if kind == "guest" and not await is_admin(chat, request["uid"]) and not fits_limit(chat, data, old, id_):
+        raise web.HTTPBadRequest(text=NO_PLACES)
     if kind == "guest" and "status" in patch:
         data["manual"] = True  # опрос больше не перезапишет этот статус
     db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), id_))
