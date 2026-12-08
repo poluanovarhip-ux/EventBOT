@@ -1,5 +1,6 @@
 """Бот + API для Mini App в одном процессе."""
 import asyncio, hashlib, hmac, json, os, re, sqlite3, time
+from io import BytesIO
 from datetime import datetime, timedelta
 from html import escape
 from urllib.parse import parse_qsl
@@ -108,6 +109,19 @@ TEMPLATES = {
     },
 }
 
+# Какую зону получает задача из шаблона (по названию задачи). Зона должна быть в списке зон мероприятия.
+TASK_ZONE = {
+    "Подтвердить площадку": "Банкетный зал", "Выбрать кейтеринг": "Банкетный зал", "Заказать фотографа": "Фотозона",
+    "Разослать приглашения": "Вход", "Подтвердить меню с кейтерингом": "Банкетный зал", "Проверить рассадку": "Банкетный зал",
+    "Проверить музыку и тайминг с ведущим": "Банкетный зал",
+    "Согласовать площадку": "Основной зал", "Утвердить программу и спикеров": "Сцена", "Заказать кейтеринг": "Бар",
+    "Подготовить список гостей": "Регистрация", "Проверить звук и свет": "Сцена", "Напечатать бейджи": "Регистрация",
+    "Согласовать райдер": "Гримёрка", "Запустить продажу билетов": "Вход", "Заказать охрану": "Вход",
+    "Проверить технику на площадке": "Сцена", "Проверить списки на входе": "Вход",
+    "Составить список гостей": "Вход", "Заказать торт": "Стол с едой", "Купить напитки и еду": "Стол с едой",
+    "Подготовить музыку": "Гостиная",
+}
+
 db = sqlite3.connect(os.getenv("DB_PATH", "data.db"), check_same_thread=False)
 db.execute("""create table if not exists items(
     id integer primary key autoincrement, chat_id integer not null,
@@ -117,6 +131,16 @@ db.execute("""create table if not exists members(
     chat_id integer, user_id integer, name text, username text,
     primary key(chat_id, user_id))""")
 db.execute("create table if not exists sent_marks(chat_id integer, key text, primary key(chat_id, key))")
+db.execute("create table if not exists dm_users(user_id integer primary key)")  # кому бот может писать в личку
+
+
+def can_dm(uid) -> bool:
+    return db.execute("select 1 from dm_users where user_id=?", (int(uid),)).fetchone() is not None
+
+
+def allow_dm(uid):
+    db.execute("insert or ignore into dm_users(user_id) values(?)", (int(uid),))
+    db.commit()
 
 
 def was_sent(chat_id, key):
@@ -175,7 +199,9 @@ async def on_member(ev: ChatMemberUpdated):
 @dp.message(Command("start", "app"))
 async def open_panel(m: Message):
     if m.chat.type == "private":
-        await m.answer("Добавь меня в чат мероприятия и напиши там /app")
+        if m.from_user:
+            allow_dm(m.from_user.id)
+        await m.answer("Добавь меня в чат мероприятия и напиши там /app. Теперь я смогу присылать тебе назначенные задачи")
         return
     url = f"https://t.me/{BOT_USERNAME}/{APP_SHORT}?startapp={m.chat.id}"
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть панель", url=url)]])
@@ -324,6 +350,139 @@ async def rsvp_cb(cb: CallbackQuery):
                    (chat, "guest", json.dumps(data, ensure_ascii=False)))
     db.commit()
     await cb.answer("Записали")
+
+
+# ---------- задачи: уведомление исполнителю ----------
+task_notice: dict[tuple, float] = {}   # (task_id, who_id) -> время последнего уведомления
+pending_q: dict[tuple, tuple] = {}     # (chat_id, user_id) -> (task_id, время), ждём текст вопроса
+PRIO = {"low": "низкий", "medium": "средний", "high": "высокий"}
+
+
+def task_status(d):
+    return d.get("status") or ("done" if d.get("done") else "new")
+
+
+def date_ru(s):
+    try:
+        return datetime.strptime(str(s), "%Y-%m-%d").strftime("%d.%m.%Y")
+    except ValueError:
+        return str(s)
+
+
+def event_name(chat):
+    for (raw,) in db.execute("select data from items where chat_id=? and kind='meta'", (chat,)).fetchall():
+        return json.loads(raw).get("name") or "Мероприятие"
+    return "Мероприятие"
+
+
+def task_kb(status):
+    row = []
+    if status == "new":
+        row.append(InlineKeyboardButton(text="Принять", callback_data="tk:acc:%d"))
+    row.append(InlineKeyboardButton(text="Задать вопрос", callback_data="tk:ask:%d"))
+    row.append(InlineKeyboardButton(text="Выполнено", callback_data="tk:done:%d"))
+    return row
+
+
+def kb_for(tid, status):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=b.text, callback_data=b.callback_data % tid) for b in task_kb(status)]])
+
+
+async def notify_task(chat, tid, d) -> bool:
+    uid = int(d["who_id"])
+    if time.monotonic() - task_notice.get((tid, uid), -1e9) < 300:
+        return False
+    task_notice[(tid, uid)] = time.monotonic()
+    zone = ""
+    if d.get("zone_id") not in ("", None):
+        row = db.execute("select data from items where id=? and chat_id=? and kind='zone'",
+                         (int(d["zone_id"]), chat)).fetchone()
+        zone = json.loads(row[0]).get("title", "") if row else ""
+    lines = [f"📌 {escape(event_name(chat))}", "Тебе назначена задача", ""]
+    if zone: lines.append(f"Зона: {escape(zone)}")
+    lines.append(f"Задача: {escape(d['title'])}")
+    if d.get("due"): lines.append(f"Дедлайн: {escape(date_ru(d['due']))}")
+    if d.get("notes"): lines.append(f"Комментарий: {escape(d['notes'])}")
+    text, kb = "\n".join(lines), kb_for(tid, "new")
+    if can_dm(uid):
+        try:
+            await bot.send_message(uid, text, parse_mode="HTML", reply_markup=kb)
+            return True
+        except Exception as e:
+            print("task dm error:", e)
+    try:  # человек не запускал бота или заблокировал его: пишем в чат с упоминанием
+        await bot.send_message(chat, mention(uid, d.get("who") or "исполнитель") + "\n" + text,
+                               parse_mode="HTML", reply_markup=kb)
+        return True
+    except Exception as e:
+        print("task chat notify error:", e)
+        return False
+
+
+@dp.callback_query(F.data.startswith("tk:"))
+async def task_cb(cb: CallbackQuery):
+    try:
+        _, act, tid = (cb.data or "").split(":")
+        tid = int(tid)
+    except ValueError:
+        await cb.answer("Не удалось обработать")
+        return
+    row = db.execute("select chat_id, data from items where id=? and kind='task'", (tid,)).fetchone()
+    if not row or not cb.message:
+        await cb.answer("Задача удалена", show_alert=True)
+        return
+    d = json.loads(row[1])
+    if str(d.get("who_id")) != str(cb.from_user.id):
+        await cb.answer("Эта задача назначена не тебе", show_alert=True)
+        return
+    st = task_status(d)
+    if act == "ask":
+        pending_q[(cb.message.chat.id, cb.from_user.id)] = (tid, time.monotonic())
+        await cb.message.answer("Напиши вопрос по задаче одним сообщением, я передам его организатору")
+        await cb.answer()
+        return
+    if act == "acc" and st == "new":
+        d["status"], label = "accepted", "принято"
+    elif act == "done" and st != "done":
+        d["status"], d["done"], label = "done", True, "выполнено"
+    else:
+        await cb.answer("Статус уже обновлён")
+        return
+    db.execute("update items set data=? where id=?", (json.dumps(d, ensure_ascii=False), tid))
+    db.commit()
+    base = (getattr(cb.message, "html_text", "") or "").split("\n\nСтатус:")[0]
+    try:
+        await cb.message.edit_text(base + f"\n\nСтатус: {label}", parse_mode="HTML",
+                                   reply_markup=None if d["status"] == "done" else kb_for(tid, "accepted"))
+    except Exception as e:
+        print("task edit error:", e)
+    await cb.answer("Записали")
+
+
+@dp.message(F.text, lambda m: bool(m.from_user) and (m.chat.id, m.from_user.id) in pending_q
+            and not (m.text or "").startswith("/"))
+async def task_question(m: Message):
+    tid, ts = pending_q.pop((m.chat.id, m.from_user.id))
+    if time.monotonic() - ts > 600:
+        return
+    row = db.execute("select chat_id, data from items where id=? and kind='task'", (tid,)).fetchone()
+    if not row:
+        return
+    chat, d = row[0], json.loads(row[1])
+    who = []
+    if d.get("created_by"):
+        r = db.execute("select name from members where chat_id=? and user_id=?", (chat, d["created_by"])).fetchone()
+        who.append(mention(d["created_by"], r[0] if r else "организатор"))
+    else:
+        try:
+            who = [mention(a.user.id, full_name(a.user)) for a in await bot.get_chat_administrators(chat) if not a.user.is_bot]
+        except Exception as e:
+            print("question admins error:", e)
+    text = (f"Вопрос по задаче «{escape(d.get('title', ''))}» от {mention(m.from_user.id, full_name(m.from_user))}:\n"
+            f"{escape(m.text[:500])}\n{', '.join(who)}")
+    await bot.send_message(chat, text, parse_mode="HTML")
+    await m.answer("Вопрос отправлен")
 
 
 async def reminder_loop():
@@ -514,12 +673,169 @@ async def chat_of(request) -> int:
             raise ValueError
         remember(chat_id, user_id, " ".join(filter(None, [user.get("first_name"), user.get("last_name")])),
                  user.get("username", ""))
+        if user.get("allows_write_to_pm"):
+            allow_dm(user_id)
+        request["uid"] = user_id
         return chat_id
     except Exception:
         raise web.HTTPForbidden(text="Открой панель кнопкой из чата")
 
 
+admin_cache: dict[tuple, tuple] = {}
+avatar_cache: dict[int, tuple] = {}
+
+
+async def is_admin(chat, uid) -> bool:
+    hit = admin_cache.get((chat, uid))
+    if hit and time.monotonic() - hit[0] < 60:
+        return hit[1]
+    try:
+        ok = (await bot.get_chat_member(chat, uid)).status in ("creator", "administrator")
+    except Exception:
+        ok = False
+    admin_cache[(chat, uid)] = (time.monotonic(), ok)
+    return ok
+
+
+def forbid(text="Недостаточно прав. Это могут делать админы чата"):
+    return web.HTTPForbidden(text=text)
+
+
+async def can_edit(chat, uid, kind, d, patch) -> bool:
+    if await is_admin(chat, uid):
+        return True
+    if kind == "meta":
+        return False
+    if d.get("created_by") == uid:
+        return True
+    if kind == "task" and str(d.get("who_id")) == str(uid) and set(patch) <= {"status", "done"}:
+        return True
+    return kind == "guest" and str(d.get("user_id")) == str(uid)
+
+
+def norm(kind, data, patch):
+    """Держим в согласии старые и новые поля: done/status у задач, paid/status у расходов."""
+    if kind == "task":
+        if "status" in patch:
+            data["done"] = patch["status"] == "done"
+        elif "done" in patch:
+            old = task_status({**data, "done": False}) if "status" in data else "new"
+            data["status"] = "done" if patch["done"] else ("new" if old == "done" else old)
+    elif kind == "expense":
+        if "status" in patch:
+            data["paid"] = patch["status"] == "paid"
+        elif "paid" in patch:
+            data["status"] = "paid" if patch["paid"] else "planned"
+    return data
+
+
 # ---------- API ----------
+async def me_api(request):
+    chat = await chat_of(request)
+    return web.json_response({"id": request["uid"], "admin": await is_admin(chat, request["uid"])})
+
+
+async def avatar_api(request):
+    chat = await chat_of(request)
+    try:
+        uid = int(request.match_info["uid"])
+    except ValueError:
+        raise web.HTTPBadRequest()
+    if not db.execute("select 1 from members where chat_id=? and user_id=?", (chat, uid)).fetchone():
+        raise web.HTTPNotFound()
+    hit = avatar_cache.get(uid)
+    if not hit or time.time() - hit[0] > 86400:
+        data = None
+        try:
+            ph = await bot.get_user_profile_photos(uid, limit=1)
+            if ph.total_count and ph.photos:
+                buf = BytesIO()
+                await bot.download(ph.photos[0][0].file_id, destination=buf)
+                data = buf.getvalue()
+        except Exception as e:
+            print("avatar error:", e)
+        if len(avatar_cache) > 500:
+            avatar_cache.clear()
+        avatar_cache[uid] = hit = (time.time(), data)
+    if not hit[1]:
+        raise web.HTTPNotFound()
+    return web.Response(body=hit[1], content_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+def clean_task(chat, body, base=None):
+    d = dict(base or {})
+    title = str(body.get("title") or "").strip()[:120]
+    if not title:
+        raise web.HTTPBadRequest(text="Заполни название задачи")
+    d["title"] = title
+    d["notes"] = str(body.get("notes") or "").strip()[:1000]
+    d["block"] = str(body.get("block") or "").strip()[:60]
+    due = str(body.get("due") or "")
+    d["due"] = due if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due) else ""
+    d["priority"] = body.get("priority") if body.get("priority") in PRIO else "medium"
+    try:
+        zid = int(body.get("zone_id"))
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Выбери зону")
+    if not db.execute("select 1 from items where id=? and chat_id=? and kind='zone'", (zid, chat)).fetchone():
+        raise web.HTTPBadRequest(text="Зона не найдена")
+    d["zone_id"] = zid
+    who = body.get("who_id")
+    if who in ("", None, 0):
+        d["who_id"], d["who"] = "", ""
+    else:
+        try:
+            who = int(who)
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest()
+        r = db.execute("select name from members where chat_id=? and user_id=?", (chat, who)).fetchone()
+        if not r:
+            raise web.HTTPBadRequest(text="Этого человека нет в чате")
+        d["who_id"], d["who"] = who, r[0]
+    return d
+
+
+async def task_create(request):
+    chat = await chat_of(request)
+    try:
+        body = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest()
+    d = clean_task(chat, body)
+    d.update(done=False, status="new", created_by=request["uid"])
+    if d["who_id"]:
+        d["assigned_at"] = datetime.now(TZ).strftime("%Y-%m-%dT%H:%M")
+    cur = db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
+                     (chat, "task", json.dumps(d, ensure_ascii=False)))
+    db.commit()
+    sent = bool(body.get("notify") and d["who_id"] and await notify_task(chat, cur.lastrowid, d))
+    return web.json_response({"id": cur.lastrowid, "notified": sent})
+
+
+async def task_update(request):
+    chat = await chat_of(request)
+    tid = int(request.match_info["id"])
+    row = db.execute("select data from items where id=? and chat_id=? and kind='task'", (tid, chat)).fetchone()
+    if not row:
+        raise web.HTTPNotFound()
+    old = json.loads(row[0])
+    if not await can_edit(chat, request["uid"], "task", old, {"title"}):
+        raise forbid()
+    try:
+        body = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest()
+    d = clean_task(chat, body, old)
+    changed = str(old.get("who_id") or "") != str(d["who_id"] or "")
+    if changed and d["who_id"]:
+        d["assigned_at"] = datetime.now(TZ).strftime("%Y-%m-%dT%H:%M")
+        if task_status(d) != "done":
+            d["status"] = "new"
+    db.execute("update items set data=? where id=?", (json.dumps(d, ensure_ascii=False), tid))
+    db.commit()
+    sent = bool(changed and body.get("notify") and d["who_id"] and await notify_task(chat, tid, d))
+    return web.json_response({"ok": True, "notified": sent})
+
 async def list_items(request):
     chat = await chat_of(request)
     rows = db.execute("select id, kind, data from items where chat_id=?", (chat,)).fetchall()
@@ -544,6 +860,10 @@ async def add_item(request):
     kind = body.pop("kind", None)
     if kind not in KINDS or len(json.dumps(body)) > 2000:
         raise web.HTTPBadRequest()
+    uid = request["uid"]
+    if kind == "meta" and not await is_admin(chat, uid):
+        raise forbid()
+    body = norm(kind, {**{k: v for k, v in body.items() if k != "created_by"}, "created_by": uid}, body)
     cur = db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
                      (chat, kind, json.dumps(body, ensure_ascii=False)))
     db.commit()
@@ -553,10 +873,14 @@ async def add_item(request):
 async def patch_item(request):
     chat = await chat_of(request)
     id_ = int(request.match_info["id"])
-    row = db.execute("select data from items where id=? and chat_id=?", (id_, chat)).fetchone()
+    row = db.execute("select kind, data from items where id=? and chat_id=?", (id_, chat)).fetchone()
     if not row:
         raise web.HTTPNotFound()
-    data = {**json.loads(row[0]), **await request.json()}
+    kind, old = row[0], json.loads(row[1])
+    patch = {k: v for k, v in (await request.json()).items() if k != "created_by"}
+    if not await can_edit(chat, request["uid"], kind, old, patch):
+        raise forbid()
+    data = norm(kind, {**old, **patch}, patch)
     db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), id_))
     db.commit()
     return web.json_response({"ok": True})
@@ -564,7 +888,11 @@ async def patch_item(request):
 
 async def delete_item(request):
     chat = await chat_of(request)
-    db.execute("delete from items where id=? and chat_id=?", (int(request.match_info["id"]), chat))
+    id_ = int(request.match_info["id"])
+    row = db.execute("select kind, data from items where id=? and chat_id=?", (id_, chat)).fetchone()
+    if row and not await can_edit(chat, request["uid"], row[0], json.loads(row[1]), {"title"}):
+        raise forbid()
+    db.execute("delete from items where id=? and chat_id=?", (id_, chat))
     db.commit()
     return web.json_response({"ok": True})
 
@@ -629,6 +957,9 @@ async def sos_api(request):
 
 async def apply_template(request):
     chat = await chat_of(request)
+    uid = request["uid"]
+    if not await is_admin(chat, uid):
+        raise forbid()
     try:
         name = (await request.json()).get("name")
     except Exception:
@@ -638,7 +969,8 @@ async def apply_template(request):
         raise web.HTTPBadRequest()
     rows = db.execute("select id, kind, data from items where chat_id=? order by id", (chat,)).fetchall()
     have = [(i, k, json.loads(d)) for i, k, d in rows]
-    zones = {d.get("title", "").lower() for _, k, d in have if k == "zone"}
+    zone_ids = {d.get("title", "").lower(): i for i, k, d in have if k == "zone"}
+    zones = set(zone_ids)
     events = {(d.get("title"), d.get("start")) for _, k, d in have if k == "event"}
     tasks = {d.get("title", "").lower() for _, k, d in have if k == "task"}
     meta = next(((i, d) for i, k, d in have if k == "meta"), None)
@@ -649,8 +981,9 @@ async def apply_template(request):
         pass
 
     def add(kind, data):
-        db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
-                   (chat, kind, json.dumps(data, ensure_ascii=False)))
+        cur = db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
+                         (chat, kind, json.dumps({**data, "created_by": uid}, ensure_ascii=False)))
+        return cur.lastrowid
 
     created = {"zone": 0, "task": 0, "event": 0}
     skipped = skipped_events = 0
@@ -659,14 +992,15 @@ async def apply_template(request):
             skipped += 1
             continue
         zones.add(title.lower())
-        add("zone", {"title": title, "who": "", "who_id": "", "contact": ""})
+        zone_ids[title.lower()] = add("zone", {"title": title, "who": "", "who_id": "", "contact": ""})
         created["zone"] += 1
     for t in tpl["tasks"]:
         if t["title"].lower() in tasks:
             skipped += 1
             continue
         tasks.add(t["title"].lower())
-        data = {"title": t["title"], "who": t.get("who", ""), "done": False}
+        data = {"title": t["title"], "who": t.get("who", ""), "done": False, "status": "new", "priority": "medium",
+                "zone_id": zone_ids.get(TASK_ZONE.get(t["title"], "").lower(), "")}
         if base:
             data["due"] = (base + timedelta(days=t["days"])).strftime("%Y-%m-%d")
         add("task", data)
@@ -758,6 +1092,10 @@ async def main():
         web.get("/", index),
         web.get("/api/items", list_items),
         web.get("/api/members", list_members),
+        web.get("/api/me", me_api),
+        web.get("/api/avatar/{uid}", avatar_api),
+        web.post("/api/task", task_create),
+        web.patch("/api/task/{id}", task_update),
         web.post("/api/items", add_item),
         web.post("/api/sos", sos_api),
         web.post("/api/template", apply_template),
