@@ -1,5 +1,6 @@
+
 """Бот + API для Mini App в одном процессе."""
-import asyncio, hashlib, hmac, json, os, re, sqlite3, time
+import asyncio, hashlib, hmac, json, math, os, re, sqlite3, time
 from io import BytesIO
 from datetime import datetime, timedelta
 from html import escape
@@ -8,8 +9,10 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from openpyxl import load_workbook
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+                           PollAnswer)
 
 TOKEN = os.environ["BOT_TOKEN"]
 BOT_USERNAME = os.environ["BOT_USERNAME"]
@@ -110,6 +113,11 @@ db.execute("""create table if not exists members(
     chat_id integer, user_id integer, name text, username text,
     primary key(chat_id, user_id))""")
 db.execute("create table if not exists sent_marks(chat_id integer, key text, primary key(chat_id, key))")
+db.execute("""create table if not exists polls(
+    id integer primary key autoincrement, chat_id integer not null, poll_id text unique, src_msg integer,
+    question text, options text, yes text, confirmed integer default 0, created_by integer)""")
+db.execute("""create table if not exists poll_votes(
+    poll_id integer, user_id integer, name text, options text, primary key(poll_id, user_id))""")
 db.execute("create table if not exists dm_users(user_id integer primary key)")  # кому бот может писать в личку
 
 
@@ -321,7 +329,7 @@ async def rsvp_cb(cb: CallbackQuery):
             found = (id_, d)
             break
     if found:
-        data = {**found[1], "title": name, "count": count, "status": status}
+        data = {**found[1], "title": name, "count": count, "status": status, "manual": False}
         db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), found[0]))
     else:
         data = {"title": name, "count": count, "status": status, "user_id": uid, "source": "rsvp"}
@@ -462,6 +470,211 @@ async def task_question(m: Message):
             f"{escape(m.text[:500])}\n{', '.join(who)}")
     await bot.send_message(chat, text, parse_mode="HTML")
     await m.answer("Вопрос отправлен")
+
+
+# ---------- опросы присутствия ----------
+# Telegram показывает боту, кто и как проголосовал, только в неанонимных опросах, созданных самим ботом.
+# Поэтому пересланный опрос бот пересоздаёт от своего имени и собирает людей из него.
+YES_RE = re.compile(r"^\s*(да\b|приду|придем|придём|буду|иду|пойду|еду|поеду|\+|✅|👍|участву|с удовольствием)", re.I)
+NO_RE = re.compile(r"^\s*(не\b|нет|без\b|❌|👎|-)", re.I)
+MAYBE_RE = re.compile(r"^\s*(возможно|не знаю|пока|думаю|может|под вопросом|🤔)", re.I)
+
+
+def guess_yes(opts):
+    return [i for i, o in enumerate(opts) if YES_RE.match(o) and not NO_RE.match(o) and not MAYBE_RE.match(o)]
+
+
+def plus_count(text):
+    m = re.search(r"\+\s*(\d{1,2})", text)
+    return min(int(m.group(1)) + 1, 11) if m else 1  # "+1" значит гость и ещё один человек
+
+
+def vote_result(opts, yes, ids):
+    ids = [i for i in ids if 0 <= i < len(opts)]
+    if not ids:
+        return "wait", 1
+    ys = [i for i in ids if i in yes]
+    if ys:
+        return "yes", max(plus_count(opts[i]) for i in ys)
+    if any(MAYBE_RE.match(opts[i]) for i in ids):
+        return "wait", 1
+    return "no", 1
+
+
+def poll_row(pid):
+    r = db.execute("select id, chat_id, poll_id, question, options, yes, confirmed, created_by from polls where id=?",
+                   (pid,)).fetchone()
+    return r and {"id": r[0], "chat": r[1], "poll": r[2], "q": r[3], "opts": json.loads(r[4]),
+                  "yes": json.loads(r[5]), "ok": r[6], "by": r[7]}
+
+
+def apply_vote(chat, poll_id, uid, name, status, count):
+    for id_, raw in db.execute("select id, data from items where chat_id=? and kind='guest'", (chat,)).fetchall():
+        d = json.loads(raw)
+        if str(d.get("user_id")) == str(uid):
+            if d.get("manual"):
+                return
+            d.update(status=status, count=count, source="poll", poll_id=poll_id)
+            db.execute("update items set data=? where id=?", (json.dumps(d, ensure_ascii=False), id_))
+            db.commit()
+            return
+    d = {"title": name, "count": count, "status": status, "user_id": uid, "source": "poll", "poll_id": poll_id}
+    db.execute("insert into items(chat_id, kind, data) values(?,?,?)", (chat, "guest", json.dumps(d, ensure_ascii=False)))
+    db.commit()
+
+
+def resync_poll(p):
+    for uid, name, ids in db.execute("select user_id, name, options from poll_votes where poll_id=?", (p["id"],)).fetchall():
+        st, cnt = vote_result(p["opts"], p["yes"], json.loads(ids))
+        apply_vote(p["chat"], p["poll"], uid, name, st, cnt)
+
+
+def poll_summary(p):
+    yes = no = wait = 0
+    voted = set()
+    for uid, ids in db.execute("select user_id, options from poll_votes where poll_id=?", (p["id"],)).fetchall():
+        st, cnt = vote_result(p["opts"], p["yes"], json.loads(ids))
+        voted.add(uid)
+        if st == "yes": yes += cnt
+        elif st == "no": no += 1
+        else: wait += 1
+    missing = [{"id": u, "name": n, "username": un} for u, n, un in
+               db.execute("select user_id, name, username from members where chat_id=?", (p["chat"],)).fetchall()
+               if u not in voted]
+    return {"id": p["id"], "question": p["q"], "yes": yes, "no": no, "wait": wait,
+            "confirmed": bool(p["ok"]), "missing": missing}
+
+
+def yes_kb(pid, opts, yes):
+    rows = [[InlineKeyboardButton(text=("✓ " if i in yes else "") + o[:40], callback_data=f"py:{pid}:{i}")]
+            for i, o in enumerate(opts)]
+    rows.append([InlineKeyboardButton(text="Готово", callback_data=f"pd:{pid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def offer_poll(src: Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Собирать людей из этого опроса", callback_data="pl:copy")]])
+    await src.reply("Telegram не показывает боту, кто голосовал в чужом опросе, видны только итоги. "
+                    "Я создам такой же опрос от своего имени, и в нём буду видеть ответы. "
+                    "Голосовать в нём придётся заново.", reply_markup=kb)
+
+
+@dp.message(F.poll)
+async def on_poll_msg(m: Message):
+    if m.chat.type == "private" or not m.from_user or m.from_user.is_bot:
+        return
+    if getattr(m, "forward_origin", None) or getattr(m, "forward_date", None):
+        await offer_poll(m)
+
+
+@dp.message(Command("trackpoll"))
+async def trackpoll_cmd(m: Message):
+    src = m.reply_to_message
+    if m.chat.type == "private" or not src or not src.poll:
+        await m.answer("Ответь этой командой на опрос в чате мероприятия")
+        return
+    await offer_poll(src)
+
+
+@dp.callback_query(F.data == "pl:copy")
+async def poll_copy(cb: CallbackQuery):
+    src = cb.message.reply_to_message if cb.message else None
+    if not src or not src.poll:
+        await cb.answer("Исходный опрос не найден", show_alert=True)
+        return
+    chat = cb.message.chat.id
+    if not (await is_admin(chat, cb.from_user.id) or (src.from_user and src.from_user.id == cb.from_user.id)):
+        await cb.answer("Это может сделать админ чата или тот, кто прислал опрос", show_alert=True)
+        return
+    if db.execute("select 1 from polls where chat_id=? and src_msg=?", (chat, src.message_id)).fetchone():
+        await cb.answer("Из этого опроса я уже собираю людей", show_alert=True)
+        return
+    p = src.poll
+    opts = [o.text[:100] for o in p.options]
+    try:
+        sent = await bot.send_poll(chat, p.question[:300], opts, is_anonymous=False,
+                                   allows_multiple_answers=bool(p.allows_multiple_answers))
+    except Exception as e:
+        print("poll copy error:", e)
+        await cb.answer("Не удалось создать опрос", show_alert=True)
+        return
+    yes = guess_yes(opts)
+    cur = db.execute("insert into polls(chat_id, poll_id, src_msg, question, options, yes, created_by) values(?,?,?,?,?,?,?)",
+                     (chat, sent.poll.id, src.message_id, p.question[:300], json.dumps(opts, ensure_ascii=False),
+                      json.dumps(yes), cb.from_user.id))
+    db.commit()
+    await bot.send_message(chat, "Какие ответы считать «придёт»? Отметь и нажми «Готово»",
+                           reply_markup=yes_kb(cur.lastrowid, opts, yes))
+    await cb.answer("Опрос создан")
+
+
+async def poll_allowed(cb, p):
+    return await is_admin(p["chat"], cb.from_user.id) or p["by"] == cb.from_user.id
+
+
+@dp.callback_query(F.data.startswith("py:"))
+async def poll_yes(cb: CallbackQuery):
+    try:
+        _, pid, idx = (cb.data or "").split(":")
+        p, idx = poll_row(int(pid)), int(idx)
+    except ValueError:
+        await cb.answer("Не удалось обработать")
+        return
+    if not p or not 0 <= idx < len(p["opts"]):
+        await cb.answer("Опрос не найден", show_alert=True)
+        return
+    if not await poll_allowed(cb, p):
+        await cb.answer("Это может сделать админ чата или тот, кто создал опрос", show_alert=True)
+        return
+    yes = [i for i in p["yes"] if i != idx] if idx in p["yes"] else sorted(p["yes"] + [idx])
+    db.execute("update polls set yes=? where id=?", (json.dumps(yes), p["id"]))
+    db.commit()
+    try:
+        await cb.message.edit_reply_markup(reply_markup=yes_kb(p["id"], p["opts"], yes))
+    except Exception as e:
+        print("poll kb error:", e)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("pd:"))
+async def poll_done(cb: CallbackQuery):
+    try:
+        p = poll_row(int((cb.data or "").split(":")[1]))
+    except (ValueError, IndexError):
+        p = None
+    if not p:
+        await cb.answer("Опрос не найден", show_alert=True)
+        return
+    if not await poll_allowed(cb, p):
+        await cb.answer("Это может сделать админ чата или тот, кто создал опрос", show_alert=True)
+        return
+    p["yes"] = json.loads(db.execute("select yes from polls where id=?", (p["id"],)).fetchone()[0])
+    db.execute("update polls set confirmed=1 where id=?", (p["id"],))
+    db.commit()
+    resync_poll(p)
+    names = ", ".join(p["opts"][i] for i in p["yes"]) or "ничего не выбрано"
+    try:
+        await cb.message.edit_text(f"Принято. Считаю, что придёт тот, кто выбрал: {names}. Список гостей смотри в панели, раздел «Люди»")
+    except Exception as e:
+        print("poll done edit error:", e)
+    await cb.answer("Готово")
+
+
+@dp.poll_answer()
+async def on_poll_answer(a: PollAnswer):
+    r = db.execute("select id from polls where poll_id=?", (a.poll_id,)).fetchone()
+    if not r or not a.user or a.user.is_bot:
+        return
+    p, name = poll_row(r[0]), full_name(a.user) or str(a.user.id)
+    remember(p["chat"], a.user.id, name, a.user.username)
+    ids = list(a.option_ids)
+    db.execute("""insert into poll_votes(poll_id, user_id, name, options) values(?,?,?,?)
+        on conflict(poll_id, user_id) do update set name=excluded.name, options=excluded.options""",
+               (p["id"], a.user.id, name, json.dumps(ids)))
+    db.commit()
+    st, cnt = vote_result(p["opts"], p["yes"], ids)
+    apply_vote(p["chat"], p["poll"], a.user.id, name, st, cnt)
 
 
 async def reminder_loop():
@@ -708,6 +921,28 @@ def norm(kind, data, patch):
     return data
 
 
+def check_money(kind, data, patch, admin):
+    """Проверяем деньги и число людей. Кто сколько сдал, отмечают только админы."""
+    if kind == "guest" and "paid_sum" in patch and not admin:
+        raise forbid("Отмечать, кто сдал деньги, могут только админы чата")
+    fields = {"guest": ("paid_sum", "kids"), "meta": ("fee_adult", "fee_child", "budget")}.get(kind, ())
+    for k in fields:
+        v = patch.get(k)
+        if v in (None, ""):
+            continue
+        if type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1e12:
+            raise web.HTTPBadRequest(text="Сумма и число людей должны быть числом не меньше нуля")
+    if kind == "meta" and patch.get("budget_mode", "manual") not in ("manual", "collected"):
+        raise web.HTTPBadRequest()
+    if kind == "guest" and ("kids" in patch or "count" in patch):
+        try:
+            count, kids = int(data.get("count") or 1), int(data.get("kids") or 0)
+        except (TypeError, ValueError, OverflowError):
+            raise web.HTTPBadRequest(text="Число людей должно быть числом")
+        if kids > count:
+            raise web.HTTPBadRequest(text="Детей не может быть больше, чем людей всего")
+
+
 # ---------- API ----------
 async def me_api(request):
     chat = await chat_of(request)
@@ -833,6 +1068,31 @@ async def list_members(request):
     return web.json_response([{"id": i, "name": n, "username": u} for i, n, u in rows])
 
 
+async def polls_api(request):
+    chat = await chat_of(request)
+    ids = [r[0] for r in db.execute("select id from polls where chat_id=? order by id desc limit 3", (chat,)).fetchall()]
+    return web.json_response([poll_summary(poll_row(i)) for i in ids])
+
+
+async def poll_remind(request):
+    chat = await chat_of(request)
+    if not await is_admin(chat, request["uid"]):
+        raise forbid()
+    p = poll_row(int(request.match_info["id"]))
+    if not p or p["chat"] != chat:
+        raise web.HTTPNotFound()
+    missing = poll_summary(p)["missing"][:40]
+    if not missing:
+        return web.json_response({"ok": True, "sent": 0})
+    key = f"remind:{p['id']}:{datetime.now(TZ).strftime('%Y-%m-%d')}"
+    if was_sent(chat, key):
+        return web.json_response({"error": "limited"}, status=429)
+    mark_sent(chat, key)
+    text = f"Проголосуйте в опросе «{escape(p['q'])}»: " + ", ".join(mention(m["id"], m["name"]) for m in missing)
+    await bot.send_message(chat, text, parse_mode="HTML")
+    return web.json_response({"ok": True, "sent": len(missing)})
+
+
 async def add_item(request):
     chat = await chat_of(request)
     body = await request.json()
@@ -842,6 +1102,7 @@ async def add_item(request):
     uid = request["uid"]
     if kind == "meta" and not await is_admin(chat, uid):
         raise forbid()
+    check_money(kind, body, body, await is_admin(chat, uid))
     body = norm(kind, {**{k: v for k, v in body.items() if k != "created_by"}, "created_by": uid}, body)
     cur = db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
                      (chat, kind, json.dumps(body, ensure_ascii=False)))
@@ -860,6 +1121,9 @@ async def patch_item(request):
     if not await can_edit(chat, request["uid"], kind, old, patch):
         raise forbid()
     data = norm(kind, {**old, **patch}, patch)
+    check_money(kind, data, patch, await is_admin(chat, request["uid"]))
+    if kind == "guest" and "status" in patch:
+        data["manual"] = True  # опрос больше не перезапишет этот статус
     db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), id_))
     db.commit()
     return web.json_response({"ok": True})
@@ -871,6 +1135,8 @@ async def delete_item(request):
     row = db.execute("select kind, data from items where id=? and chat_id=?", (id_, chat)).fetchone()
     if row and not await can_edit(chat, request["uid"], row[0], json.loads(row[1]), {"title"}):
         raise forbid()
+    if row and row[0] == "guest" and json.loads(row[1]).get("paid_sum") and not await is_admin(chat, request["uid"]):
+        raise forbid("Этот гость уже сдал деньги, удалить его может только админ")
     db.execute("delete from items where id=? and chat_id=?", (id_, chat))
     db.commit()
     return web.json_response({"ok": True})
@@ -913,6 +1179,165 @@ async def import_guests(request):
         added += 1
     db.commit()
     return web.json_response({"ok": True, "added": added, "skipped": skipped})
+
+
+# ---------- импорт из Excel ----------
+XLSX_COLUMNS = {
+    "name": ("имя", "фио", "гость", "участник"), "adults": ("взрослых", "взрослые"),
+    "kids": ("детей", "дети"), "count": ("всего", "человек"),
+    "paid": ("сдано", "сдал", "оплачено", "оплата"), "status": ("статус", "придет"),
+}
+XLSX_STATUS = {"придет": "yes", "да": "yes", "не придет": "no", "нет": "no", "ждем": "wait"}
+XLSX_MAX_ROWS = 500
+
+
+def cell_text(v):
+    return "" if v is None else str(v).strip()
+
+
+def cell_key(v):
+    return cell_text(v).lower().replace("ё", "е")
+
+
+def cell_number(v, label):
+    """Пустая ячейка даёт None. Понимает «1 500,50»."""
+    if cell_text(v) == "":
+        return None
+    try:
+        n = float("".join(str(v).split()).replace(",", "."))
+    except ValueError:
+        raise ValueError(f"в колонке «{label}» не число")
+    if not math.isfinite(n) or not 0 <= n <= 1e12:
+        raise ValueError(f"в колонке «{label}» недопустимое число")
+    return n
+
+
+def cell_people(v, label):
+    n = cell_number(v, label)
+    if n is None:
+        return None
+    if n != int(n) or n > 100:
+        raise ValueError(f"в колонке «{label}» нужно целое число до 100")
+    return int(n)
+
+
+def read_xlsx(blob):
+    """Первый лист: строка заголовков и строки с людьми. Возвращает [(номер строки, {поле: значение})]."""
+    try:
+        book = load_workbook(BytesIO(blob), read_only=True, data_only=True)
+        rows = []
+        for row in book.worksheets[0].iter_rows(values_only=True):
+            rows.append(row)
+            if len(rows) > XLSX_MAX_ROWS + 1:
+                break
+        book.close()
+    except Exception:
+        raise web.HTTPBadRequest(text="Не получилось прочитать файл. Нужна таблица .xlsx")
+    if len(rows) > XLSX_MAX_ROWS + 1:
+        raise web.HTTPBadRequest(text=f"Слишком большая таблица, максимум {XLSX_MAX_ROWS} строк")
+    columns = {}
+    for i, title in enumerate(rows[0] if rows else []):
+        for field, names in XLSX_COLUMNS.items():
+            if cell_key(title) in names:
+                columns.setdefault(field, i)
+    if "name" not in columns:
+        raise web.HTTPBadRequest(text="В первой строке нужен заголовок «Имя»")
+    result = []
+    for number, row in enumerate(rows[1:], start=2):
+        values = {f: row[i] if i < len(row) else None for f, i in columns.items()}
+        if any(cell_text(v) for v in values.values()):
+            result.append((number, values))
+    return result
+
+
+def guest_from_row(values, old, fee_adult, fee_child):
+    """Собирает запись гостя. Пустые ячейки не меняют то, что уже записано."""
+    d = dict(old)
+    adults = cell_people(values.get("adults"), "Взрослых")
+    kids = cell_people(values.get("kids"), "Детей")
+    total = cell_people(values.get("count"), "Всего")
+    old_count = int(old.get("count") or 1)
+    old_kids = min(int(old.get("kids") or 0), old_count)
+    if adults is not None:
+        kids = old_kids if kids is None else kids
+        count = adults + kids
+        if total is not None and total != count:
+            raise ValueError("«Всего» не равно сумме взрослых и детей")
+    elif total is not None:
+        count, kids = total, old_kids if kids is None else kids
+    elif kids is not None:
+        count = (old_count - old_kids if old else 1) + kids
+    else:
+        count, kids = old_count, old_kids
+    if count < 1 or kids > count:
+        raise ValueError("проверь число людей и детей")
+    d.update(count=count, kids=kids)
+
+    status = cell_key(values.get("status"))
+    if status:
+        if status not in XLSX_STATUS:
+            raise ValueError("статус должен быть: придет, не придет или ждем")
+        d.update(status=XLSX_STATUS[status], manual=True)
+
+    paid = values.get("paid")
+    word = cell_key(paid)
+    if word in ("да", "+", "сдал", "сдала", "сдали"):
+        due = (count - kids) * fee_adult + kids * fee_child
+        if d.get("status") == "no" or due <= 0:
+            raise ValueError("не могу посчитать взнос, впиши сумму числом")
+        d["paid_sum"] = round(due, 2)
+    elif word in ("нет", "-", "не сдал", "не сдала", "не сдали"):
+        d["paid_sum"] = 0
+    elif word:
+        d["paid_sum"] = round(cell_number(paid, "Сдано"), 2)
+    return d
+
+
+async def import_xlsx(request):
+    chat = await chat_of(request)
+    if not await is_admin(chat, request["uid"]):
+        raise forbid("Загружать таблицу могут только админы чата")
+    rows = read_xlsx(await request.read())
+    meta, guests = {}, {}
+    for id_, kind, raw in db.execute(
+            "select id, kind, data from items where chat_id=? and kind in ('meta','guest') order by id", (chat,)).fetchall():
+        d = json.loads(raw)
+        if kind == "guest":
+            guests.setdefault(cell_key(d.get("title")), []).append((id_, d))
+        elif not meta:
+            meta = d
+    fee_adult, fee_child = float(meta.get("fee_adult") or 0), float(meta.get("fee_child") or 0)
+    added = updated = 0
+    errors, seen = [], set()
+    for number, values in rows:
+        try:
+            name = cell_text(values.get("name"))[:100].strip()
+            key = cell_key(name)
+            if not name:
+                raise ValueError("нет имени")
+            if key in ("итого", "всего"):
+                continue
+            if key in seen:
+                raise ValueError(f"имя «{name}» повторяется в таблице")
+            seen.add(key)
+            found = guests.get(key, [])
+            if len(found) > 1:
+                raise ValueError(f"в списке несколько гостей с именем «{name}», поправь вручную")
+            if found:
+                data = guest_from_row(values, found[0][1], fee_adult, fee_child)
+                db.execute("update items set data=? where id=?", (json.dumps(data, ensure_ascii=False), found[0][0]))
+                updated += 1
+            else:
+                data = guest_from_row(values, {}, fee_adult, fee_child)
+                data = {"status": "yes" if data.get("paid_sum") else "wait", **data,
+                        "title": name, "source": "import", "created_by": request["uid"]}
+                db.execute("insert into items(chat_id, kind, data) values(?,?,?)",
+                           (chat, "guest", json.dumps(data, ensure_ascii=False)))
+                added += 1
+        except ValueError as e:
+            errors.append(f"Строка {number}: {e}")
+    db.commit()
+    return web.json_response({"ok": True, "added": added, "updated": updated, "errors": errors})
 
 
 async def sos_api(request):
@@ -1072,6 +1497,8 @@ async def main():
         web.get("/api/items", list_items),
         web.get("/api/members", list_members),
         web.get("/api/me", me_api),
+        web.get("/api/polls", polls_api),
+        web.post("/api/polls/{id}/remind", poll_remind),
         web.get("/api/avatar/{uid}", avatar_api),
         web.post("/api/task", task_create),
         web.patch("/api/task/{id}", task_update),
@@ -1080,6 +1507,7 @@ async def main():
         web.post("/api/template", apply_template),
         web.post("/api/shift", shift_api),
         web.post("/api/guests/import", import_guests),
+        web.post("/api/guests/xlsx", import_xlsx),
         web.patch("/api/items/{id}", patch_item),
         web.delete("/api/items/{id}", delete_item),
     ])
