@@ -145,6 +145,29 @@ def remember(chat_id, uid, name, username=""):
     db.commit()
 
 
+async def in_chat(chat_id, uid):
+    """True: человек в чате, False: его там точно нет, None: Telegram не дал проверить."""
+    try:
+        m = await bot.get_chat_member(chat_id, uid)
+    except Exception as e:
+        text = str(e).lower()
+        if any(s in text for s in ("user not found", "member not found", "participant_id_invalid")):
+            return False
+        print("member check error:", e)
+        return None
+    if m.status == "restricted":
+        return bool(m.is_member)
+    return m.status not in ("left", "kicked")
+
+
+async def drop_outsiders(chat_id):
+    """Убираем из команды тех, кого нет в чате (например, голосовавших в пересланном опросе)."""
+    for (uid,) in db.execute("select user_id from members where chat_id=?", (chat_id,)).fetchall():
+        if await in_chat(chat_id, uid) is False:
+            db.execute("delete from members where chat_id=? and user_id=?", (chat_id, uid))
+            db.commit()
+
+
 def full_name(u):
     return " ".join(filter(None, [u.first_name, u.last_name]))
 
@@ -735,7 +758,9 @@ async def on_poll_answer(a: PollAnswer):
     if not r or not a.user or a.user.is_bot:
         return
     p, name = poll_row(r[0]), full_name(a.user) or str(a.user.id)
-    remember(p["chat"], a.user.id, name, a.user.username)
+    # опрос могли переслать в чат участников: голос считаем, но в команду берём только тех, кто в чате оргов
+    if await in_chat(p["chat"], a.user.id) is True:
+        remember(p["chat"], a.user.id, name, a.user.username)
     ids = list(a.option_ids)
     db.execute("""insert into poll_votes(poll_id, user_id, name, options) values(?,?,?,?)
         on conflict(poll_id, user_id) do update set name=excluded.name, options=excluded.options""",
@@ -1023,7 +1048,10 @@ async def avatar_api(request):
         uid = int(request.match_info["uid"])
     except ValueError:
         raise web.HTTPBadRequest()
-    if not db.execute("select 1 from members where chat_id=? and user_id=?", (chat, uid)).fetchone():
+    known = db.execute("select 1 from members where chat_id=? and user_id=?", (chat, uid)).fetchone() or any(
+        str(json.loads(d).get("user_id")) == str(uid)
+        for (d,) in db.execute("select data from items where chat_id=? and kind='guest'", (chat,)).fetchall())
+    if not known:
         raise web.HTTPNotFound()
     hit = avatar_cache.get(uid)
     if not hit or time.time() - hit[0] > 86400:
@@ -1132,6 +1160,7 @@ async def list_members(request):
                 remember(chat, a.user.id, full_name(a.user), a.user.username)
     except Exception as e:
         print("admins error:", e)
+    await drop_outsiders(chat)
     rows = db.execute("select user_id, name, username from members where chat_id=? order by name", (chat,)).fetchall()
     return web.json_response([{"id": i, "name": n, "username": u} for i, n, u in rows])
 
